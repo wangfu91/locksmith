@@ -40,7 +40,7 @@ Options:
           Print help (see a summary with '-h')
 ```
 
-Processes that cannot be accessed or have already exited are silently skipped, even when running as administrator. Results include only the processes Locksmith could identify; an empty result does not guarantee that the path is unused.
+Processes that cannot be accessed or have already exited are silently skipped, even when running as administrator. Locksmith also skips individual handles that take longer than 200 ms to query. An empty result does not guarantee that the path is unused.
 
 ### Exit codes
 
