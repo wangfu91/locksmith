@@ -1,4 +1,13 @@
-use std::{collections::HashMap, ffi::c_void, path::PathBuf, rc::Rc};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle},
+    path::PathBuf,
+    rc::Rc,
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
 
 use anyhow::anyhow;
 use windows::{
@@ -33,6 +42,7 @@ pub fn enum_handles(kill: bool, target: &Target) -> anyhow::Result<Vec<HandleInf
     let own_pid = std::process::id() as usize;
     let target_value = target.handle().0 as usize;
     let file_type = file_object_type(handle_entries(&buffer)?, own_pid, target_value);
+    let mut worker = NameQueryWorker::start()?;
     let mut cache = HashMap::new();
     let mut matched = std::collections::HashSet::new();
     let mut handles = Vec::new();
@@ -52,13 +62,20 @@ pub fn enum_handles(kill: bool, target: &Target) -> anyhow::Result<Vec<HandleInf
         let Some(process) = cached_process(&mut cache, pid, kill) else {
             continue;
         };
-        match get_handle_info(entry, process, file_type.is_some()) {
-            Ok(Some(info)) if target.matches(&info.nt_path) => {
-                matched.insert(pid);
-                handles.push(info);
-            }
-            _ => {}
+        let Ok(handle) = duplicate_handle(entry, &process) else {
+            continue;
+        };
+        let Some(nt_path) =
+            worker.query(handle, file_type.is_some(), Duration::from_millis(200))?
+        else {
+            continue;
+        };
+        let info = HandleInfo { process, nt_path };
+        if !target.matches(&info.nt_path) {
+            continue;
         }
+        matched.insert(pid);
+        handles.push(info);
     }
     Ok(handles)
 }
@@ -84,11 +101,10 @@ fn cached_process(
         .clone()
 }
 
-fn get_handle_info(
+fn duplicate_handle(
     entry: SystemHandleTableEntryInfoEx,
-    process: Rc<Process>,
-    known_file_type: bool,
-) -> anyhow::Result<Option<HandleInfo>> {
+    process: &Process,
+) -> windows::core::Result<OwnedHandle> {
     let mut duplicate = HANDLE::default();
     // SAFETY: the retained source process and output pointer are live. A stale
     // snapshot handle value can fail, but never transfers ownership of the source.
@@ -104,15 +120,65 @@ fn get_handle_info(
         )
     }?;
     // SAFETY: successful DuplicateHandle created a new independent owned handle.
-    let duplicate = unsafe { Owned::new(duplicate) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(duplicate.0) })
+}
+
+// GetFileType and NtQueryObject can block on an unrelated file. Like PowerToys,
+// reuse one worker until a query times out. Only one request is in flight.
+struct NameQueryWorker {
+    requests: mpsc::Sender<(OwnedHandle, bool)>,
+    replies: mpsc::Receiver<Option<PathBuf>>,
+}
+
+impl NameQueryWorker {
+    fn start() -> std::io::Result<Self> {
+        let (requests, incoming) = mpsc::channel();
+        let (outgoing, replies) = mpsc::channel();
+        thread::Builder::new().spawn(move || {
+            for (handle, known_file_type) in incoming {
+                let path = query_file_name(handle, known_file_type);
+                if outgoing.send(path).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self { requests, replies })
+    }
+
+    fn query(
+        &mut self,
+        handle: OwnedHandle,
+        known_file_type: bool,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        self.requests
+            .send((handle, known_file_type))
+            .map_err(|_| anyhow!("Handle query worker stopped"))?;
+        match self.replies.recv_timeout(timeout) {
+            Ok(path) => Ok(path),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // The detached worker owns its handle and buffers. Replace both
+                // channels so a late reply can never match the next process.
+                *self = Self::start()?;
+                Ok(None)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(anyhow!("Handle query worker stopped"))
+            }
+        }
+    }
+}
+
+fn query_file_name(handle: OwnedHandle, known_file_type: bool) -> Option<PathBuf> {
+    // SAFETY: into_raw_handle transfers sole ownership to the Windows wrapper.
+    let duplicate = unsafe { Owned::new(HANDLE(handle.into_raw_handle())) };
     if unsafe { GetFileType(*duplicate) } != FILE_TYPE_DISK {
-        return Ok(None);
+        return None;
     }
-    if !known_file_type && !is_handle_type_file(&duplicate)? {
-        return Ok(None);
+    if !known_file_type && !is_handle_type_file(&duplicate).ok()? {
+        return None;
     }
-    let nt_path = handle_to_nt_path(&duplicate)?;
-    Ok(Some(HandleInfo { process, nt_path }))
+    handle_to_nt_path(&duplicate).ok()
 }
 
 fn file_object_type(
@@ -203,6 +269,36 @@ struct SystemHandleTableEntryInfoEx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeout_isolates_late_replies_and_resumes_scanning() {
+        let executable = std::env::current_exe().unwrap();
+        let open = || std::fs::File::open(&executable).unwrap().into();
+        // Keep the first request pending without relying on thread scheduling.
+        let (requests, pending) = mpsc::channel();
+        let (late_reply, replies) = mpsc::channel();
+        let mut worker = NameQueryWorker { requests, replies };
+        assert!(
+            worker
+                .query(open(), true, Duration::ZERO)
+                .unwrap()
+                .is_none()
+        );
+        let _pending_handle = pending.try_recv().unwrap();
+        let _ = late_reply.send(Some("stale".into()));
+
+        let target = Target::open(&executable).unwrap();
+        for known_file_type in [true, false] {
+            let path = worker
+                .query(open(), known_file_type, Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert!(
+                target.matches(&path),
+                "unexpected path after timeout: {path:?}"
+            );
+        }
+    }
 
     #[test]
     fn file_type_filter_uses_live_sample_and_has_a_fallback() {
