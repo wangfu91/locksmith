@@ -46,10 +46,6 @@ pub struct HandleScan {
     pub unverified: bool,
 }
 
-fn stable_duplicates(before: &Option<Vec<usize>>, after: &Option<Vec<usize>>) -> bool {
-    before.is_some() && before == after
-}
-
 impl HandleScan {
     fn start_failed(mut self, error: std::io::Error) -> anyhow::Result<Self> {
         // Only a stall can require a replacement worker. Preserve prior results.
@@ -103,6 +99,57 @@ enum Pass {
     Deferred,
 }
 
+struct FileSnapshot {
+    slots: Vec<Slot>,
+    known_type: bool,
+}
+
+// Keep only candidate slots so a retry never holds two full system tables.
+fn file_snapshot(target_value: usize) -> anyhow::Result<FileSnapshot> {
+    const SYSTEM_EXTENDED_HANDLE_INFORMATION: SYSTEM_INFORMATION_CLASS =
+        SYSTEM_INFORMATION_CLASS(64);
+    let buffer = nt_ext::nt_query_information_loop(SYSTEM_EXTENDED_HANDLE_INFORMATION)?;
+    let file_type = file_object_type(
+        handle_entries(&buffer)?,
+        std::process::id() as usize,
+        target_value,
+    );
+    let mut slots = Vec::new();
+    for entry in handle_entries(&buffer)?.filter(|entry| is_file_candidate(*entry, file_type)) {
+        if let Ok(pid) = u32::try_from(entry.unique_process_id) {
+            slots.try_reserve(1)?;
+            slots.push((pid, entry.handle_value));
+        }
+    }
+    Ok(FileSnapshot {
+        slots,
+        known_type: file_type.is_some(),
+    })
+}
+
+// If a worker releases a duplicate during the snapshot, its number may
+// already belong to the application. Retry once, preserving non-host slots.
+fn handle_snapshot<T>(
+    check_host: bool,
+    mut query: impl FnMut() -> anyhow::Result<T>,
+    mut duplicates: impl FnMut() -> Option<Vec<usize>>,
+) -> anyhow::Result<(T, Option<Vec<usize>>)> {
+    if !check_host {
+        return Ok((query()?, None));
+    }
+    let before = duplicates();
+    let first = query()?;
+    let after = duplicates();
+    if before == after || after.is_none() {
+        return Ok((first, after));
+    }
+    let Ok(fresh) = query() else {
+        return Ok((first, None));
+    };
+    let current = duplicates();
+    Ok((fresh, if current == after { current } else { None }))
+}
+
 /// Find processes with handles matching the target. A read-only scan may also
 /// use the target itself to recover matches missed by a stalled query.
 pub fn enum_handles(
@@ -110,19 +157,14 @@ pub fn enum_handles(
     target: &Target,
     budget: &mut Budget,
 ) -> anyhow::Result<HandleScan> {
-    const SYSTEM_EXTENDED_HANDLE_INFORMATION: SYSTEM_INFORMATION_CLASS =
-        SYSTEM_INFORMATION_CLASS(64);
     if budget.exhausted() {
         return Ok(HandleScan {
             interrupted: true,
             ..Default::default()
         });
     }
-    let mut duplicates = crate::workers::previous_duplicates();
-    let mut buffer = nt_ext::nt_query_information_loop(SYSTEM_EXTENDED_HANDLE_INFORMATION)?;
-    let own_pid = std::process::id() as usize;
+    let own_pid = std::process::id();
     let target_value = target.handle().0 as usize;
-    let file_type = file_object_type(handle_entries(&buffer)?, own_pid, target_value);
     let mut cache = HashMap::new();
     let mut worker = None;
     let mut scan = HandleScan::default();
@@ -137,50 +179,43 @@ pub fn enum_handles(
         {
             break;
         }
-        if pass == Pass::Deferred {
-            drop(buffer);
-            duplicates = crate::workers::previous_duplicates();
-            let Ok(data) = nt_ext::nt_query_information_loop(SYSTEM_EXTENDED_HANDLE_INFORMATION)
-            else {
+        let check_host = !kill
+            && !budget.skip_host
+            && !scan.processes.contains_key(&own_pid)
+            && (pass == Pass::Initial || deferred.iter().any(|&(pid, _)| pid == own_pid));
+        let (snapshot, excluded) = match handle_snapshot(
+            check_host,
+            || file_snapshot(target_value),
+            crate::workers::previous_duplicates,
+        ) {
+            Ok(result) => result,
+            Err(error) if pass == Pass::Initial => return Err(error),
+            Err(_) => {
                 scan.interrupted = true;
                 break;
-            };
-            buffer = data;
-        }
-        // A retired worker can release a slot while Windows copies the table.
-        // Its number may already refer to a file opened by the application.
-        if !kill
-            && (pass == Pass::Initial || deferred.iter().any(|&(pid, _)| pid == std::process::id()))
-        {
-            budget.skip_host |=
-                !stable_duplicates(&duplicates, &crate::workers::previous_duplicates());
-        }
-        let excluded = duplicates.as_deref().unwrap_or_default();
-        let Ok(mut entries) = handle_entries(&buffer) else {
-            scan.interrupted = true;
-            break;
+            }
         };
+        budget.skip_host |= check_host && excluded.is_none();
+        let mut entries = snapshot.slots.into_iter();
         loop {
             let mut pending: Pending = entries
                 .by_ref()
-                .filter_map(|entry| {
-                    let skip_own_handle = entry.unique_process_id == own_pid
-                        && (kill
-                            || budget.skip_host
-                            || excluded.contains(&entry.handle_value)
-                            || entry.handle_value == target_value);
-                    if skip_own_handle || !is_file_candidate(entry, file_type) {
+                .filter_map(|slot @ (pid, value)| {
+                    if pid == own_pid
+                        && (value == target_value
+                            || excluded
+                                .as_ref()
+                                .is_none_or(|handles| handles.contains(&value)))
+                    {
                         return None;
                     }
-                    let pid = u32::try_from(entry.unique_process_id).ok()?;
-                    let slot = (pid, entry.handle_value);
                     if scan.processes.contains_key(&pid)
                         || (pass == Pass::Deferred && !deferred.contains(&slot))
                     {
                         return None;
                     }
                     let process = cached_process(&mut cache, pid, kill)?;
-                    Some((slot, duplicate_handle(entry, &process).ok()?))
+                    Some((slot, duplicate_handle(value, &process).ok()?))
                 })
                 .take(BATCH_SIZE)
                 .collect();
@@ -190,7 +225,7 @@ pub fn enum_handles(
             while !pending.is_empty() {
                 let active = match &worker {
                     Some(active) => active,
-                    None => match Worker::start(file_type.is_some(), target.matcher.clone()) {
+                    None => match Worker::start(snapshot.known_type, target.matcher.clone()) {
                         Ok(active) => worker.insert(active),
                         Err(error) => return scan.start_failed(error),
                     },
@@ -350,17 +385,14 @@ fn cached_process(
         .clone()
 }
 
-fn duplicate_handle(
-    entry: SystemHandleTableEntryInfoEx,
-    process: &Process,
-) -> windows::core::Result<OwnedHandle> {
+fn duplicate_handle(value: usize, process: &Process) -> windows::core::Result<OwnedHandle> {
     let mut duplicate = HANDLE::default();
     // SAFETY: the retained source process and output pointer are live. A stale
     // snapshot handle value can fail, but never transfers ownership of the source.
     unsafe {
         DuplicateHandle(
             process.raw(),
-            HANDLE(entry.handle_value as *mut c_void),
+            HANDLE(value as *mut c_void),
             GetCurrentProcess(),
             &mut duplicate,
             0,
@@ -499,11 +531,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn host_filter_requires_stable_worker_handles() {
+    fn snapshot_retries_only_for_changed_host_exclusions() {
         let active = Some(vec![42]);
-        assert!(stable_duplicates(&active, &active));
-        assert!(!stable_duplicates(&active, &Some(vec![])));
-        assert!(!stable_duplicates(&None, &None));
+        let idle = Some(vec![]);
+        for (states, expected) in [
+            (vec![], (1, None)),
+            (vec![None, None], (1, None)),
+            (vec![active.clone(), active.clone()], (1, active.clone())),
+            (
+                vec![active.clone(), idle.clone(), idle.clone()],
+                (2, idle.clone()),
+            ),
+            (vec![Some(vec![42, 43]), active, idle], (2, None)),
+        ] {
+            let mut slots = states.into_iter();
+            let mut snapshots = [1, 2].into_iter();
+            let result = handle_snapshot(
+                slots.len() > 0,
+                || Ok(snapshots.next().unwrap()),
+                || slots.next().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(result, expected);
+            assert_eq!(snapshots.len(), 2 - expected.0);
+            assert!(slots.next().is_none());
+        }
+    }
+
+    #[test]
+    fn failed_retry_keeps_first_snapshot_and_skips_host() {
+        let mut slots = [Some(vec![42]), Some(vec![])].into_iter();
+        let mut results = [Ok(1), Err(anyhow!("retry failed"))].into_iter();
+        let result =
+            handle_snapshot(true, || results.next().unwrap(), || slots.next().unwrap()).unwrap();
+        assert_eq!(result, (1, None));
+        assert!(results.next().is_none());
     }
 
     #[test]

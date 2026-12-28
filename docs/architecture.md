@@ -99,9 +99,13 @@ worker duplicates while still considering files opened by the application.
 Host handles follow the same two passes as other candidates. Querying them
 all immediately could exhaust the timeout budget before later matches.
 
-The scanner checks worker handles before and after each relevant snapshot.
-A retired worker can close a handle whose number the application then reuses.
-If the lists differ or a PID lookup can still open files, the scanner skips
-host handles and sets both `host_handles_skipped` and `incomplete`. Loaded
-modules are still checked. A full worker pool leaves a partial report.
+Only passes that need host handles check worker duplicates before and after
+taking a snapshot. A worker can close a handle whose number the application
+then reuses. If the list changes, the scanner retries once. It keeps only
+candidate PIDs and handle values from the first table so a failed retry
+can still supply matches from other processes.
+
+If the retry fails, the list changes again or a PID lookup is still active,
+the scanner skips host handles and sets both `host_handles_skipped` and
+`incomplete`. Loaded modules are still checked. A full worker pool leaves a partial report.
 A system error starting the first worker counts as a handle-stage failure.
