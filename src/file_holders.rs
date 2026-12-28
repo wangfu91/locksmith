@@ -38,6 +38,7 @@ pub struct Lookup {
     pub stalled: bool,
 }
 
+/// Validates the reply size and collects distinct PIDs above 4, excluding this process.
 fn parse(words: &[usize], bytes: usize) -> Option<HashSet<u32>> {
     // ULONG count followed by a pointer-aligned ULONG_PTR array.
     let count = *words.first()? as u32 as usize;
@@ -54,6 +55,8 @@ fn parse(words: &[usize], bytes: usize) -> Option<HashSet<u32>> {
     Some(ids)
 }
 
+/// Queries PIDs using the file, starting each attempt before the deadline.
+/// An in-flight Windows call may still finish late.
 fn query(handle: HANDLE, deadline: Instant) -> Option<HashSet<u32>> {
     let mut buf = vec![0usize; 128];
     while Instant::now() < deadline {
@@ -95,6 +98,8 @@ enum Identity {
     Fat(u32, u32, u32),
 }
 
+/// Reads the file ID, falling back to the volume serial and file index on
+/// FAT32 or exFAT if time remains.
 fn identity(handle: HANDLE, deadline: Instant) -> Option<Identity> {
     if Instant::now() >= deadline {
         return None;
@@ -119,6 +124,7 @@ fn identity(handle: HANDLE, deadline: Instant) -> Option<Identity> {
         .then_some(Identity::Fat(info.dwVolumeSerialNumber, hi, lo))
 }
 
+/// Reopens the path and requires a single link, the same NT path and matching identity.
 fn open_matching(
     path: &std::path::Path,
     id: &Identity,
@@ -132,6 +138,8 @@ fn open_matching(
 
 // Opening processes, validating liveness and re-opening the path all
 // run under one deadline. Only owned handles cross the channel.
+/// Limits how long the caller waits without cancelling a late worker.
+/// Failure to start the worker yields an empty lookup without a stall.
 fn bounded(
     deadline: Instant,
     job: impl FnOnce() -> Option<Vec<(u32, OwnedHandle)>> + Send + 'static,
@@ -154,11 +162,15 @@ fn bounded(
     receive(&recv, deadline)
 }
 
+/// Lookup outcome classified by the worker before sending the reply.
 enum Reply {
+    /// The worker finished before the deadline. `None` means no usable result.
     Completed(Option<Vec<(u32, OwnedHandle)>>),
+    /// The worker checked the clock at or after the deadline and discarded the result.
     Expired,
 }
 
+/// Waits for the remaining time and counts only a timeout or an expired reply as a stall.
 fn receive(recv: &mpsc::Receiver<Reply>, deadline: Instant) -> Lookup {
     match recv.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Reply::Completed(Some(items))) => Lookup {
@@ -176,6 +188,8 @@ fn receive(recv: &mpsc::Receiver<Reply>, deadline: Instant) -> Lookup {
     }
 }
 
+/// Rejects batches over 1,024 PIDs and skips processes that cannot be opened
+/// for read-only checks. Abandons the batch if time runs out before the next open.
 fn open_candidates(first: HashSet<u32>, deadline: Instant) -> Option<Vec<(u32, OwnedHandle)>> {
     if first.is_empty() || first.len() > 1024 {
         return None;

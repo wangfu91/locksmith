@@ -60,7 +60,7 @@ impl HandleScan {
         self.timeouts += 1;
         budget.charge();
         if self.timeouts == 1 && !kill && !budget.exhausted() && target.single_link {
-            let supplemental = crate::target_pids::lookup(target, TIMEOUT);
+            let supplemental = crate::file_holders::lookup(target, TIMEOUT);
             // A stalled native query consumes one slot in the same budget.
             if supplemental.stalled {
                 budget.charge();
@@ -186,7 +186,7 @@ pub fn enum_handles(
         let (snapshot, excluded) = match handle_snapshot(
             check_host,
             || file_snapshot(target_value),
-            crate::workers::previous_duplicates,
+            crate::workers::worker_handles_to_exclude,
         ) {
             Ok(result) => result,
             Err(error) if pass == Pass::Initial => return Err(error),
@@ -296,7 +296,7 @@ impl Worker {
                 let mut batch = job.lock().unwrap();
                 while let Some((slot @ (pid, _), handle)) = batch.pending.pop_front() {
                     // Closing a skipped duplicate also happens outside the lock.
-                    permit.current(Some(&handle));
+                    permit.set_current(Some(&handle));
                     batch.current = Some((pid, Instant::now()));
                     let skip = batch.results.contains(&pid);
                     let probe = batch.probe;
@@ -307,7 +307,7 @@ impl Worker {
                     } else {
                         query(handle, known, probe, &matcher)
                     };
-                    permit.current(None);
+                    permit.set_current(None);
                     batch = job.lock().unwrap();
                     match result {
                         Ok(Query::Match) => batch.results.push(pid),
@@ -468,7 +468,7 @@ fn is_handle_type_file(safe_file_handle: &Owned<HANDLE>) -> anyhow::Result<bool>
         std::ptr::read_unaligned(buffer.as_ptr() as *const PUBLIC_OBJECT_TYPE_INFORMATION)
     };
 
-    let object_type_name = string_ext::from_buffer(&buffer, object_type_info.TypeName)?;
+    let object_type_name = string_ext::extract_utf16(&buffer, object_type_info.TypeName)?;
     Ok(object_type_name == "File")
 }
 
@@ -484,7 +484,7 @@ pub fn handle_to_nt_path(safe_file_handle: &Owned<HANDLE>) -> anyhow::Result<Pat
         std::ptr::read_unaligned(buffer.as_ptr() as *const OBJECT_NAME_INFORMATION)
     };
 
-    let object_name = string_ext::from_buffer(&buffer, object_name_info.Name)?;
+    let object_name = string_ext::extract_utf16(&buffer, object_name_info.Name)?;
     Ok(PathBuf::from(object_name))
 }
 

@@ -42,7 +42,7 @@ pub fn mapped_file_name(
     );
     // SAFETY: a complete C header of integers and an opaque pointer is present.
     let name = unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<UNICODE_STRING>()) };
-    Ok(std::path::PathBuf::from(crate::string_ext::from_buffer(
+    Ok(std::path::PathBuf::from(crate::string_ext::extract_utf16(
         &buffer, name,
     )?))
 }

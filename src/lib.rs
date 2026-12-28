@@ -21,13 +21,12 @@ use std::{
     rc::Rc,
     sync::Mutex,
 };
+mod file_holders;
 mod handle_ext;
 mod nt_ext;
 mod path_ext;
 mod process_ext;
 mod string_ext;
-mod target_pids;
-mod wide_query;
 mod workers;
 
 #[cfg(feature = "cli")]

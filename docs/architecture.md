@@ -47,7 +47,7 @@ The handle that already timed out is not itself queued for retry.
 Reordering helps when the blocked handle belongs to an unrelated file.
 When it belongs to the target, skipping it can hide the very process we want.
 On the first stall of a read-only scan, if budget remains and the target has
-one link, [the supplemental lookup](../src/target_pids.rs) asks Windows which
+one link, [the supplemental lookup](../src/file_holders.rs) asks Windows which
 processes use the target via `FileProcessIdsUsingFileInformation` (class 47).
 
 The lookup queries the original object, retains read-only process handles,

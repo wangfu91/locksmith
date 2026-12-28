@@ -26,7 +26,7 @@ use windows::{
     core::{Error, Owned, PWSTR},
 };
 
-use crate::{path_ext::Target, wide_query};
+use crate::{path_ext::Target, string_ext};
 #[cfg(test)]
 use windows::Win32::System::ProcessStatus::GetModuleFileNameExW;
 
@@ -102,7 +102,7 @@ impl Process {
     }
 
     pub fn image_path(&self) -> anyhow::Result<PathBuf> {
-        let units = wide_query::query(|buffer| {
+        let units = string_ext::query_utf16(|buffer| {
             let mut length = buffer.len() as u32;
             // SAFETY: retained process handle and writable UTF-16 buffer are live.
             match unsafe {
@@ -257,7 +257,7 @@ fn query_modules(
 }
 /// Ask for the existing mapping's name; never reopen a foreign loader path.
 fn mapped_module_path(process: &Owned<HANDLE>, module: HMODULE) -> anyhow::Result<PathBuf> {
-    let buffer = wide_query::query(|buffer| {
+    let buffer = string_ext::query_utf16(|buffer| {
         // SAFETY: the process handle is live; the API queries the remote address,
         // rather than dereferencing it in this process. The output slice is valid.
         let length = unsafe { GetMappedFileNameW(**process, module.0, buffer) } as usize;
@@ -294,7 +294,7 @@ fn get_module_name(
     safe_process_handle: &Owned<HANDLE>,
     module: Option<HMODULE>,
 ) -> anyhow::Result<PathBuf> {
-    let buffer = wide_query::query(|buffer| {
+    let buffer = string_ext::query_utf16(|buffer| {
         let length =
             unsafe { GetModuleFileNameExW(Some(**safe_process_handle), module, buffer) } as usize;
         if length == 0 {
