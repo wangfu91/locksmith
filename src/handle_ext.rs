@@ -54,13 +54,13 @@ impl HandleScan {
     /// Records completed work even if the worker stalled or disconnected.
     fn merge_batch(
         &mut self,
-        batch: &mut Batch,
+        outcome: &mut BatchOutcome,
         deferred: &mut HashSet<Slot>,
         cache: &ProcessCache,
     ) {
-        self.unverified |= batch.unverified;
-        deferred.extend(batch.deferred.drain(..));
-        for pid in batch.results.drain(..) {
+        self.unverified |= outcome.unverified;
+        deferred.extend(outcome.deferred.drain(..));
+        for pid in outcome.results.drain(..) {
             let process = cache
                 .get(&pid)
                 .and_then(Option::as_ref)
@@ -238,21 +238,24 @@ pub fn enum_handles(kill: bool, target: &Target, budget: &mut Budget) -> HandleS
                     Err(error) => return scan.start_failed(error),
                 };
             let probe = pass == Pass::Initial && scan.timeouts > 0;
-            let mut batch = active.run(pending, probe);
-            scan.merge_batch(&mut batch, &mut deferred, &cache);
-            if batch.failed {
-                scan.interrupted = true;
-                return scan;
-            }
-            if batch.current.is_some() {
-                worker = None;
-                scan.record_stall(target, kill, budget);
-                if budget.exhausted() {
+            let mut outcome = active.run(pending, probe);
+            scan.merge_batch(&mut outcome, &mut deferred, &cache);
+            match outcome.status {
+                BatchStatus::Completed => {}
+                BatchStatus::Stalled => {
+                    worker = None;
+                    scan.record_stall(target, kill, budget);
+                    if budget.exhausted() {
+                        scan.interrupted = true;
+                        return scan;
+                    }
+                }
+                BatchStatus::Failed => {
                     scan.interrupted = true;
                     return scan;
                 }
             }
-            batcher.reclaimed = batch.pending;
+            batcher.reclaimed = outcome.pending;
         }
     }
     scan
@@ -342,7 +345,39 @@ struct Batch {
     deferred: Vec<Slot>,
     current: Option<(u32, Instant)>,
     results: Vec<u32>,
-    failed: bool,
+    unverified: bool,
+}
+
+impl Batch {
+    /// Moves completed and unstarted work to the scanner. The worker owns any in-flight handle.
+    fn into_outcome(self, status: BatchStatus) -> BatchOutcome {
+        BatchOutcome {
+            status,
+            pending: self.pending,
+            deferred: self.deferred,
+            results: self.results,
+            unverified: self.unverified,
+        }
+    }
+}
+
+/// Why the scanner stopped waiting for a batch.
+#[derive(Debug, PartialEq, Eq)]
+enum BatchStatus {
+    /// The worker acknowledged completion.
+    Completed,
+    /// One handle reached its time limit and remains with the retiring worker.
+    Stalled,
+    /// Dispatch failed, the worker disconnected or progress could not be confirmed.
+    Failed,
+}
+
+/// Work recovered by the scanner, isolated from any late worker updates.
+struct BatchOutcome {
+    status: BatchStatus,
+    pending: Pending,
+    deferred: Vec<Slot>,
+    results: Vec<u32>,
     unverified: bool,
 }
 
@@ -404,43 +439,55 @@ impl Worker {
         })?;
         Ok(Self { jobs, done })
     }
-    /// Waits per handle and reclaims unstarted work without taking the in-flight duplicate.
-    fn run(&self, pending: Pending, probe: bool) -> Batch {
+
+    /// Dispatches a batch and returns its recoverable work even if dispatch fails.
+    fn run(&self, pending: Pending, probe: bool) -> BatchOutcome {
         let job = Arc::new(Mutex::new(Batch {
             pending,
             probe,
             ..Default::default()
         }));
-        let mut failed = self.jobs.send(job.clone()).is_err();
-        let mut wait = TIMEOUT;
-        while !failed {
-            match self.done.recv_timeout(wait) {
-                Ok(()) => break,
-                Err(mpsc::RecvTimeoutError::Disconnected) => failed = true,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let mut batch = job.lock().unwrap();
-                    if let Some((_, start)) = batch.current {
-                        wait = TIMEOUT.saturating_sub(start.elapsed());
-                        if !wait.is_zero() {
-                            continue;
-                        }
-                    }
-                    // Atomically reclaim all work except the in-flight handle.
-                    // A late reply can only update the empty, retired batch.
+        if self.jobs.send(job.clone()).is_err() {
+            return std::mem::take(&mut *job.lock().unwrap()).into_outcome(BatchStatus::Failed);
+        }
+        Self::wait_for_batch(&job, |wait| self.done.recv_timeout(wait))
+    }
 
-                    let mut retired = std::mem::take(&mut *batch);
-                    retired.failed = retired.current.is_none() && !retired.pending.is_empty();
-                    if !retired.failed && retired.current.is_none() {
-                        drop(batch);
-                        retired.failed = self.done.recv_timeout(TIMEOUT).is_err();
-                    }
-                    return retired;
+    /// Waits against the current handle's deadline and detaches progress under the batch lock.
+    fn wait_for_batch(
+        job: &Mutex<Batch>,
+        mut receive: impl FnMut(Duration) -> Result<(), mpsc::RecvTimeoutError>,
+    ) -> BatchOutcome {
+        let mut wait = TIMEOUT;
+        let status = loop {
+            match receive(wait) {
+                Ok(()) => break BatchStatus::Completed,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break BatchStatus::Failed,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            let mut batch = job.lock().unwrap();
+            if let Some((_, start)) = batch.current {
+                wait = TIMEOUT.saturating_sub(start.elapsed());
+                if !wait.is_zero() {
+                    continue;
                 }
             }
-        }
-        let mut batch = std::mem::take(&mut *job.lock().unwrap());
-        batch.failed = failed;
-        batch
+            // A late reply can only update the empty batch left with the worker.
+            let retired = std::mem::take(&mut *batch);
+            drop(batch);
+            let status = if retired.current.is_some() {
+                BatchStatus::Stalled
+            } else if !retired.pending.is_empty() {
+                BatchStatus::Failed
+            } else if receive(TIMEOUT).is_ok() {
+                // The worker released the lock before sending its completion notice.
+                BatchStatus::Completed
+            } else {
+                BatchStatus::Failed
+            };
+            return retired.into_outcome(status);
+        };
+        std::mem::take(&mut *job.lock().unwrap()).into_outcome(status)
     }
 }
 
@@ -676,16 +723,21 @@ mod tests {
         let owner = cached_process(&mut cache, pid, false).unwrap();
         let mut scan = HandleScan::default();
         let mut deferred = HashSet::from([(pid, 1)]);
-        let mut batch = Batch {
+        let batch = Batch {
             results: vec![pid],
             deferred: vec![(pid, 2)],
             unverified: true,
             current: Some((pid, Instant::now())),
             ..Default::default()
         };
-        scan.merge_batch(&mut batch, &mut deferred, &cache);
-        assert!(batch.current.is_some());
-        scan.merge_batch(&mut Batch::default(), &mut deferred, &cache);
+        let mut outcome = batch.into_outcome(BatchStatus::Failed);
+        scan.merge_batch(&mut outcome, &mut deferred, &cache);
+        assert_eq!(outcome.status, BatchStatus::Failed);
+        scan.merge_batch(
+            &mut Batch::default().into_outcome(BatchStatus::Completed),
+            &mut deferred,
+            &cache,
+        );
         assert!(scan.unverified);
         assert!(Rc::ptr_eq(&scan.processes[&pid], &owner));
         assert_eq!(deferred, HashSet::from([(pid, 1), (pid, 2)]));
@@ -793,16 +845,21 @@ mod tests {
         let (resume, wait) = mpsc::channel();
         let old = std::thread::spawn(move || {
             let job = rx.recv().unwrap();
-            {
+            let in_flight = {
                 let mut batch = job.lock().unwrap();
                 let (first, _) = batch.pending.pop_front().unwrap();
                 batch.results.push(first.0);
-                let (second, _) = batch.pending.pop_front().unwrap();
+                let (second, handle) = batch.pending.pop_front().unwrap();
+                batch.deferred.push((4, 1));
+                batch.unverified = true;
                 batch.current = Some((second.0, Instant::now()));
-            }
+                handle
+            };
             wait.recv().unwrap();
+            drop(in_flight);
             let mut retired = job.lock().unwrap();
             assert!(retired.pending.is_empty());
+            assert!(retired.results.is_empty() && retired.current.is_none());
             retired.results.push(2);
             assert!(tx.send(()).is_err());
         });
@@ -817,11 +874,10 @@ mod tests {
             false,
         );
         drop(worker);
-        resume.send(()).unwrap();
-        old.join().unwrap();
-        assert!(!batch.failed);
-        assert_eq!(batch.current.unwrap().0, 2);
+        assert_eq!(batch.status, BatchStatus::Stalled);
         assert_eq!(batch.results, vec![1]);
+        assert_eq!(batch.deferred, [(4, 1)]);
+        assert!(batch.unverified);
         // A supplemental match arrived while the worker was being replaced.
         let mut cache = ProcessCache::new();
         let mut scan = HandleScan::default();
@@ -845,6 +901,10 @@ mod tests {
         let next = Worker::start(true, Target::open(&executable).unwrap().matcher)
             .unwrap()
             .run(pending, false);
+        resume.send(()).unwrap();
+        old.join().unwrap();
+        assert_eq!(batch.results, [1]);
+        assert_eq!(next.status, BatchStatus::Completed);
         assert_eq!(next.results, [3]);
     }
 
@@ -858,7 +918,8 @@ mod tests {
             VecDeque::from([((7, 0), open()), ((7, 0), open()), ((9, 0), open())]),
             false,
         );
-        assert!(!batch.failed && batch.current.is_none() && batch.pending.is_empty());
+        assert_eq!(batch.status, BatchStatus::Completed);
+        assert!(batch.pending.is_empty());
         assert_eq!(batch.results, [7, 9]);
     }
 
@@ -875,11 +936,97 @@ mod tests {
     }
 
     #[test]
-    fn stopped_worker_reports_failure() {
+    fn dispatch_failure_returns_unstarted_handles() {
         let (jobs, rx) = mpsc::channel();
         let (_tx, done) = mpsc::channel();
         drop(rx);
-        assert!(Worker { jobs, done }.run(Pending::new(), false).failed);
+        let outcome = Worker { jobs, done }.run(one_pending_handle(), false);
+        assert_eq!(outcome.status, BatchStatus::Failed);
+        assert_eq!(outcome.pending.len(), 1);
+    }
+
+    /// Supplies one owned handle for dispatch and recovery tests.
+    fn one_pending_handle() -> Pending {
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        Pending::from([((7, 1), file.into())])
+    }
+
+    #[test]
+    fn disconnected_worker_preserves_completed_work_without_charging_a_stall() {
+        let (jobs, rx) = mpsc::channel::<Arc<Mutex<Batch>>>();
+        let (tx, done) = mpsc::channel();
+        let worker = Worker { jobs, done };
+        let thread = std::thread::spawn(move || {
+            let job = rx.recv().unwrap();
+            let mut batch = job.lock().unwrap();
+            let (slot, _handle) = batch.pending.pop_front().unwrap();
+            batch.results.push(slot.0);
+            drop(batch);
+            drop(tx);
+        });
+        let outcome = worker.run(one_pending_handle(), false);
+        thread.join().unwrap();
+        assert_eq!(outcome.status, BatchStatus::Failed);
+        assert_eq!(outcome.results, [7]);
+        assert!(outcome.pending.is_empty());
+    }
+
+    #[test]
+    fn timeout_before_any_handle_starts_fails_without_a_second_wait() {
+        let job = Mutex::new(Batch {
+            pending: one_pending_handle(),
+            ..Default::default()
+        });
+        let mut events = [Err(mpsc::RecvTimeoutError::Timeout)].into_iter();
+        let outcome = Worker::wait_for_batch(&job, |_| events.next().unwrap());
+        assert_eq!(outcome.status, BatchStatus::Failed);
+        assert_eq!(outcome.pending.len(), 1);
+        assert!(job.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn finished_batch_waits_once_more_for_the_notice_without_holding_the_lock() {
+        use mpsc::RecvTimeoutError::{Disconnected, Timeout};
+        for (notice, expected) in [
+            (Ok(()), BatchStatus::Completed),
+            (Err(Timeout), BatchStatus::Failed),
+            (Err(Disconnected), BatchStatus::Failed),
+        ] {
+            let job = Mutex::new(Batch {
+                results: vec![7],
+                ..Default::default()
+            });
+            let mut events = [Err(Timeout), notice].into_iter();
+            let outcome = Worker::wait_for_batch(&job, |wait| {
+                assert_eq!(wait, TIMEOUT);
+                if events.len() == 1 {
+                    assert!(job.try_lock().unwrap().results.is_empty());
+                }
+                events.next().unwrap()
+            });
+            assert_eq!(events.len(), 0);
+            assert_eq!(outcome.status, expected);
+            assert_eq!(outcome.results, [7]);
+        }
+    }
+
+    #[test]
+    fn new_in_flight_handle_gets_its_remaining_time() {
+        let job = Mutex::new(Batch::default());
+        let mut events = [Err(mpsc::RecvTimeoutError::Timeout), Ok(())].into_iter();
+        let outcome = Worker::wait_for_batch(&job, |wait| {
+            let mut batch = job.try_lock().unwrap();
+            if events.len() == 2 {
+                batch.current = Some((7, Instant::now() - TIMEOUT / 4));
+            } else {
+                assert!(!wait.is_zero() && wait <= TIMEOUT * 3 / 4);
+                batch.current = None;
+                batch.results.push(7);
+            }
+            events.next().unwrap()
+        });
+        assert_eq!(outcome.status, BatchStatus::Completed);
+        assert_eq!(outcome.results, [7]);
     }
 
     #[test]
