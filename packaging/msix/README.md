@@ -1,6 +1,6 @@
 # Microsoft Store package
 
-This directory packages CLI release 0.1.3 as a full-trust Windows desktop MSIX.
+This directory packages CLI release 0.2.0 as a full-trust Windows desktop MSIX.
 The identity matches the reserved **locksmith** product in Partner Center
 (Store ID `9PF14DG43JH0`). The package registers the console execution alias
 `locksmith.exe`; run it from PowerShell, Command Prompt, or Windows Terminal.
@@ -29,11 +29,11 @@ Output is under `target\msix`, which is ignored by Git. It does not sign, instal
 upload, or submit anything. Microsoft signs Store-delivered MSIX packages;
 sideloading requires a separately signed package or a development registration.
 
-The manifest's package version is `1.1.3.0`. The CLI/Cargo version remains
-`0.1.3`. Microsoft Store requires a nonzero first component and a zero fourth
+The manifest's package version is `1.2.0.0`. The CLI/Cargo version is
+`0.2.0`. Microsoft Store requires a nonzero first component and a zero fourth
 component. For pre-1.0 CLI releases, use `1.<minor>.<patch>.0`; after that,
 choose an increasing Store version independently of Cargo. Override explicitly
-with `-PackageVersion 1.1.4.0` when creating a new package revision.
+with `-PackageVersion 1.2.1.0` when creating a new package revision.
 
 The packages target x64 and ARM64 Windows Desktop, Windows 10 build 19041 or
 later. ARM64 cross-compilation does not establish runtime behavior on ARM hardware.
@@ -75,8 +75,8 @@ Get-AppxPackage -Name 55832277989FF.locksmith | Remove-AppxPackage
 ## Store submission
 
 Prepare a free, public, English (United States) listing in all available markets.
-Upload `target\msix\locksmith_1.1.3.0_x64.msix` and
-`target\msix\locksmith_1.1.3.0_arm64.msix` to Packages. Explain that `runFullTrust`
+Upload `target\msix\locksmith_1.2.0.0_x64.msix` and
+`target\msix\locksmith_1.2.0.0_arm64.msix` to Packages. Explain that `runFullTrust`
 is needed to inspect accessible process handles/modules and optionally terminate
 processes with user confirmation. Include terminal usage and Start menu behavior
 in certification notes. The root `PRIVACY.md` describes local data processing;
