@@ -310,6 +310,7 @@ mod compatibility_tests {
 
     #[test]
     fn unavailable_lookup_and_stall_are_distinct() {
+        let _guard = crate::workers::isolate_workers();
         let failed = bounded(Instant::now() + Duration::from_secs(5), || None);
         assert!(!failed.stalled && failed.processes.is_empty());
         let (resume, wait) = mpsc::channel::<()>();

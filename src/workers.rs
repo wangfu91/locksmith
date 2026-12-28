@@ -70,6 +70,25 @@ pub(crate) fn spawn_lookup(job: impl FnOnce() + Send + 'static) -> io::Result<()
     Ok(())
 }
 
+// Direct worker tests bypass scan()'s lock. Changing the global slots during
+// another test's snapshot would correctly suppress its host-process matches.
+#[cfg(test)]
+pub(crate) fn isolate_workers() -> std::sync::MutexGuard<'static, ()> {
+    use std::time::{Duration, Instant};
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // A timed-out lookup can finish after its test releases the lock.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while previous_duplicates().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "previous test left a lookup running"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    guard
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

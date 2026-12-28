@@ -532,6 +532,7 @@ mod tests {
 
     #[test]
     fn stalled_batch_preserves_results_and_leaves_remaining_work_for_replacement() {
+        let _guard = crate::workers::isolate_workers();
         let executable = std::env::current_exe().unwrap();
         let open = || OwnedHandle::from(std::fs::File::open(&executable).unwrap());
         let (jobs, rx) = mpsc::channel::<Arc<Mutex<Batch>>>();
@@ -571,6 +572,7 @@ mod tests {
 
     #[test]
     fn matched_pid_is_skipped_inside_the_batch() {
+        let _guard = crate::workers::isolate_workers();
         let path = std::env::current_exe().unwrap();
         let open = || OwnedHandle::from(std::fs::File::open(&path).unwrap());
         let worker = Worker::start(true, Target::open(&path).unwrap().matcher).unwrap();
@@ -624,6 +626,7 @@ mod tests {
 
     #[test]
     fn target_query_handle_is_excluded_but_other_own_file_handles_match() {
+        let _guard = crate::workers::isolate_workers();
         let path = std::env::temp_dir().join(format!(
             "locksmith-handle-filter-{}.tmp",
             std::process::id()
@@ -688,6 +691,7 @@ mod tests {
     // cargo test test_enum_handles -- --nocapture
     #[test]
     fn test_enum_handles() {
+        let _guard = crate::workers::isolate_workers();
         let executable = std::env::current_exe().unwrap();
         let held = std::fs::File::open(&executable).unwrap();
         let target = Target::open(&executable).unwrap();
