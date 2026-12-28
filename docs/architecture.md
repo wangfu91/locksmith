@@ -6,7 +6,7 @@ deletion or renaming, so a match alone cannot explain why an operation failed.
 
 ## Follow one scan
 
-1. [The CLI](../src/main.rs) opens the requested path once.
+1. [The CLI](../src/cli.rs) opens the requested path once.
    [Target](../src/path_ext.rs) retains the handle and the resolved NT path.
    Workers receive a copy of the matching rules. A directory called `logs`
    matches `logs\today.txt` and excludes `logs-old\today.txt`.
@@ -79,3 +79,29 @@ An individual timeout can leave a gap even when enumeration finishes.
 An empty result then carries a warning. If enumeration stops early, the CLI
 reports an incomplete scan even with matches. See the [CLI contract](../README.md)
 and [measured examples](benchmarks.md).
+
+## Embedded scans
+
+[The library](../src/lib.rs) and CLI share process discovery. The library
+returns owned paths and PIDs. The CLI keeps native handles for confirmation.
+Only the CLI interprets arguments, prints warnings and chooses exit codes.
+
+An application can outlive many calls to `scan`. A fresh timeout budget per
+call would let blocked threads accumulate. A second limit therefore caps live
+[workers](../src/workers.rs) at 16 across calls in a single library instance.
+A worker releases its slot when it returns, including after a timeout.
+This limits resource growth but cannot guarantee progress if native calls
+remain blocked. There is no overall deadline for the scan.
+
+Calls serialize before opening the target so they cannot report one another's
+temporary opens. The scanner excludes its own target handle and outstanding
+worker duplicates while still considering files opened by the application.
+Host handles follow the same two passes as other candidates. Querying them
+all immediately could exhaust the timeout budget before later matches.
+
+The scanner checks worker handles before and after each relevant snapshot.
+A retired worker can close a handle whose number the application then reuses.
+If the lists differ or a PID lookup can still open files, the scanner skips
+host handles and sets both `host_handles_skipped` and `incomplete`. Loaded
+modules are still checked. A full worker pool leaves a partial report.
+A system error starting the first worker counts as a handle-stage failure.

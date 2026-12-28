@@ -108,6 +108,7 @@ impl Target {
         }
         self.matcher.matches(subject)
     }
+    #[cfg(any(feature = "cli", test))]
     pub fn prepare_kill(&mut self) -> anyhow::Result<()> {
         self.matcher.kill_id = Some(
             file_id(self.handle())
@@ -118,6 +119,7 @@ impl Target {
 
     /// Reopen the requested path and compare its NT path and file ID with the
     /// original. Keep the returned target alive through the termination request.
+    #[cfg(any(feature = "cli", test))]
     pub fn verify_path(&self) -> anyhow::Result<Self> {
         let mut fresh = Self::open(&self.requested_path)?;
         fresh.prepare_kill()?;
@@ -125,6 +127,7 @@ impl Target {
         Ok(fresh)
     }
 
+    #[cfg(any(feature = "cli", test))]
     pub fn verify_identity(&self, fresh: &Self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.matcher.kill_id.is_some()

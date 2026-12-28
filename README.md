@@ -1,6 +1,6 @@
 # Locksmith 🔒 [![Crates.io](https://img.shields.io/crates/v/win-locksmith.svg)](https://crates.io/crates/win-locksmith) [![Downloads](https://img.shields.io/crates/d/win-locksmith.svg)](https://crates.io/crates/win-locksmith) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A Windows command-line utility that identifies processes using a file or directory, helping you investigate why it cannot be deleted or modified.
+A Windows CLI and Rust library that identify processes using a file or directory, helping you investigate why it cannot be deleted or modified.
 
 ## ✨ Features
 
@@ -22,6 +22,75 @@ Or install with Cargo, which requires [Rust and Cargo](https://www.rust-lang.org
 ```sh
 cargo install win-locksmith
 ```
+
+## Rust library
+
+The same package provides a read-only Windows API. The default `cli` feature
+keeps `cargo install win-locksmith` working. Library users can leave it enabled
+or disable it to omit `clap` and `colored`. For a local checkout, point the
+dependency at the directory containing this package's Cargo.toml.
+
+```toml
+[dependencies]
+win-locksmith = { path = "../locksmith", default-features = false }
+```
+
+```rust
+use std::io::ErrorKind;
+use win_locksmith::{scan, ScanError};
+
+fn main() -> Result<(), ScanError> {
+    let report = match scan(r"C:\work\report.txt") {
+        Ok(report) => report,
+        Err(ScanError::Target { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            eprintln!("The file no longer exists");
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+
+    for process in &report.processes {
+        let name = process.name().unwrap_or_default().to_string_lossy();
+        println!("{} {name}", process.pid);
+    }
+    if report.has_warnings() {
+        eprintln!("Some processes may be missing");
+    }
+    Ok(())
+}
+```
+
+Run the [standalone example](examples/scan.rs) from this checkout on Windows.
+
+```powershell
+cargo run --no-default-features --example scan -- "C:\work\report.txt"
+```
+
+### Interpreting a scan
+
+| Result | Meaning |
+| --- | --- |
+| `ScanError::InvalidPath` | The path is empty or contains a NUL character. |
+| `ScanError::Target` | The file or directory could not be opened or resolved. Inspect `source.kind()` or `source.raw_os_error()`. |
+| `ScanError::ScanFailed` | Both discovery stages failed. Inspect `handles` and `modules` separately. |
+| `Ok(report)` | Check `report.has_warnings()` before interpreting an empty list. A single failed stage preserves matches from the other stage. |
+
+`has_warnings()` covers incomplete scans and individual timeouts. A timeout
+can occur even when enumeration finishes. If `host_handles_skipped` is set,
+a PID lookup was active or worker handles changed during a snapshot.
+The process name borrows the file name from `image_path`, including the
+extension. Both are optional. Windows can reuse PIDs after a process exits.
+
+The blocking API scans a file or a directory and its descendants. It returns
+owned observations and never prompts or requests termination. A PID does
+not prove that a process prevents deletion. Access restrictions and races
+can hide matches even when a scan finishes.
+
+Concurrent calls serialize within one library instance. Run scans off the UI
+thread. An individual timeout can leave a worker holding a duplicate handle
+until Windows returns. If all worker slots are occupied, handle scanning stops
+and the report is incomplete. See [worker lifetime](docs/architecture.md#embedded-scans)
+before polling from a long-running application.
 
 ## 🚀 Usage
 

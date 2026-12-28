@@ -1,6 +1,6 @@
 # Working on Locksmith
 
-Locksmith is a Windows CLI written in Rust. Read [the scan design](docs/architecture.md)
+Locksmith is a Windows CLI and Rust library. Read [the scan design](docs/architecture.md)
 before changing how the program discovers or terminates processes. The
 [README](README.md) describes the CLI contract, including warnings and exit codes.
 
@@ -14,6 +14,8 @@ cargo fmt --all -- --check
 cargo build --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-targets --all-features --locked
+cargo clippy --all-targets --no-default-features --locked -- -D warnings
+cargo test --no-default-features --locked
 ```
 
 For documentation changes, run `cargo doc --locked --no-deps --document-private-items`.
