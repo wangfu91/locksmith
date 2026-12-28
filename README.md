@@ -111,6 +111,8 @@ This project is licensed under the [MIT License](LICENSE).
 
 ## 🤝 Contributing
 
+Start with the [scan design](docs/architecture.md) and [benchmark results](docs/benchmarks.md).
+
 Contributions are welcome! Please feel free to submit a Pull Request.
 
 ## 🙏 Attribution
