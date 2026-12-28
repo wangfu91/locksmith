@@ -7,26 +7,51 @@ use std::{
 use windows::{
     Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TYPE_DISK, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, GetFileType, OPEN_EXISTING,
     },
     core::{HSTRING, Owned},
 };
 
 use crate::handle_ext::handle_to_nt_path;
 
-pub struct Target {
-    pub nt_path: PathBuf,
+pub type FileId = (u64, [u8; 16]);
+#[derive(Clone)]
+pub struct Matcher {
     reference: Vec<u16>,
+    kill_id: Option<FileId>,
     is_directory: bool,
+}
+pub struct Target {
+    pub(crate) requested_path: PathBuf,
+    pub nt_path: PathBuf,
+    pub matcher: Matcher,
+    pub single_link: bool,
+
     handle: Owned<windows::Win32::Foundation::HANDLE>,
 }
 
 impl Target {
     pub fn open(win32_path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        Self::open_until(win32_path.as_ref(), None)
+    }
+
+    pub fn open_until(
+        win32_path: &Path,
+        deadline: Option<std::time::Instant>,
+    ) -> anyhow::Result<Self> {
+        let check = || {
+            anyhow::ensure!(
+                deadline.is_none_or(|end| std::time::Instant::now() < end),
+                "Target lookup expired"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        check()?;
         let handle = unsafe {
             CreateFileW(
-                &HSTRING::from(win32_path.as_ref()),
+                &HSTRING::from(win32_path),
                 0u32,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 None,
@@ -43,21 +68,30 @@ impl Target {
         // SAFETY: CreateFileW returned a new handle owned exclusively by this scope.
         let safe_handle = unsafe { Owned::new(handle) };
 
+        check()?;
         let file_type = unsafe { GetFileType(*safe_handle) };
         if file_type != FILE_TYPE_DISK {
             return Err(anyhow!("file_type != FILE_TYPE_DISK"));
         }
 
+        check()?;
         let nt_path = handle_to_nt_path(&safe_handle)?;
         anyhow::ensure!(!nt_path.as_os_str().is_empty(), "Target has no native path");
+        check()?;
         let mut information = BY_HANDLE_FILE_INFORMATION::default();
         unsafe { GetFileInformationByHandle(*safe_handle, &mut information) }
             .context("Cannot query target attributes")?;
         let reference = nt_path.as_os_str().encode_wide().collect();
         Ok(Self {
+            requested_path: win32_path.to_owned(),
+
             nt_path,
-            reference,
-            is_directory: information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+            matcher: Matcher {
+                reference,
+                kill_id: None,
+                is_directory: information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+            },
+            single_link: information.nNumberOfLinks == 1,
             handle: safe_handle,
         })
     }
@@ -66,16 +100,76 @@ impl Target {
         if subject.as_ref() == self.nt_path.as_os_str() {
             return true;
         }
-        let units: Vec<_> = subject.as_ref().encode_wide().collect();
-        (self.is_directory || self.reference.len() == units.len())
-            && matches_wide(&self.reference, &units)
+        self.matcher.matches(subject)
+    }
+    pub fn prepare_kill(&mut self) -> anyhow::Result<()> {
+        self.matcher.kill_id = Some(
+            file_id(self.handle())
+                .context("Cannot safely terminate processes without a target file ID")?,
+        );
+        Ok(())
     }
 
+    pub fn verify_path(&self) -> anyhow::Result<Self> {
+        let mut fresh = Self::open(&self.requested_path)?;
+        fresh.prepare_kill()?;
+        self.verify_identity(&fresh)?;
+        Ok(fresh)
+    }
+
+    pub fn verify_identity(&self, fresh: &Self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.matcher.kill_id.is_some()
+                && self.matcher.kill_id == fresh.matcher.kill_id
+                && self.nt_path == fresh.nt_path,
+            "Target identity changed or could not be verified"
+        );
+        Ok(())
+    }
     pub fn handle(&self) -> windows::Win32::Foundation::HANDLE {
         *self.handle
     }
 }
 
+pub fn file_id(handle: windows::Win32::Foundation::HANDLE) -> anyhow::Result<FileId> {
+    // The legacy 64-bit index is not unique on ReFS.
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: live file and writable, correctly sized FILE_ID_INFO.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .context("FileIdInfo failed")?;
+    let id = info.FileId.Identifier;
+    (id != [0; 16] && id != [255; 16])
+        .then_some((info.VolumeSerialNumber, id))
+        .context("Invalid file identifier")
+}
+
+impl Matcher {
+    pub fn accepts_handle(
+        &self,
+        handle: windows::Win32::Foundation::HANDLE,
+    ) -> anyhow::Result<bool> {
+        match self.kill_id {
+            Some(expected) if !self.is_directory => Ok(file_id(handle)? == expected),
+            _ => Ok(true),
+        }
+    }
+    pub fn matches(&self, subject: impl AsRef<OsStr>) -> bool {
+        let units: Vec<_> = subject.as_ref().encode_wide().collect();
+        // Destructive scans cannot assume a case-insensitive namespace.
+        if self.kill_id.is_some() && !units.starts_with(&self.reference) {
+            return false;
+        }
+        (self.is_directory || self.reference.len() == units.len())
+            && matches_wide(&self.reference, &units)
+    }
+}
 #[cfg(test)]
 pub fn win32_path_to_nt_path(path: impl AsRef<Path>) -> anyhow::Result<PathBuf> {
     Ok(Target::open(path)?.nt_path)
@@ -283,5 +377,32 @@ mod tests {
     fn test_is_same_or_ancestor_of_not_direct_child() {
         // Example: ref = "A\B", subject = "A\BC" (should be false)
         assert!(!is_same_or_ancestor_of(r"C:\Us", r"C:\Users"));
+    }
+}
+
+#[cfg(test)]
+mod kill_tests {
+    use super::*;
+
+    #[test]
+    fn destructive_match_requires_exact_case_and_file_identity() {
+        let mut target = Target::open(std::env::current_exe().unwrap()).unwrap();
+        let other = Target::open(std::env::temp_dir()).unwrap();
+        target.prepare_kill().unwrap();
+        assert!(target.matcher.accepts_handle(target.handle()).unwrap());
+        assert!(!target.matcher.accepts_handle(other.handle()).unwrap());
+        assert!(
+            target
+                .matcher
+                .accepts_handle(windows::Win32::Foundation::HANDLE::default())
+                .is_err()
+        );
+        let mut matcher = target.matcher;
+        matcher.reference = "Report.txt".encode_utf16().collect();
+        assert!(!matcher.matches("report.txt"));
+        assert!(matcher.matches("Report.txt"));
+        matcher.is_directory = true;
+        assert!(!matcher.matches(r"report.txt\child"));
+        assert!(matcher.matches(r"Report.txt\child"));
     }
 }

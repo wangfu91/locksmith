@@ -40,6 +40,15 @@ pub struct Process {
 }
 
 impl Process {
+    pub fn from_read_only(pid: u32, handle: std::os::windows::io::OwnedHandle) -> Self {
+        use std::os::windows::io::IntoRawHandle;
+        // SAFETY: transfer sole ownership back to the Windows wrapper.
+        Self {
+            pid,
+            handle: unsafe { Owned::new(HANDLE(handle.into_raw_handle())) },
+            can_terminate: false,
+        }
+    }
     pub fn open(
         pid: u32,
         rights: PROCESS_ACCESS_RIGHTS,
@@ -61,6 +70,22 @@ impl Process {
             handle: unsafe { Owned::new(raw) },
             can_terminate,
         })
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        // SAFETY: both owning process handles remain live through the comparison.
+        unsafe {
+            windows::Win32::Foundation::CompareObjectHandles(self.raw(), other.raw()).as_bool()
+        }
+    }
+
+    pub fn is_running(h: &std::os::windows::io::OwnedHandle) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        // Only used for handles opened with SYNCHRONIZE. Fail closed on errors.
+        unsafe {
+            windows::Win32::System::Threading::WaitForSingleObject(HANDLE(h.as_raw_handle()), 0)
+                == windows::Win32::Foundation::WAIT_TIMEOUT
+        }
     }
 
     pub fn raw(&self) -> HANDLE {
@@ -505,5 +530,36 @@ mod tests {
         let target = Target::open(std::env::current_exe().unwrap()).unwrap();
         let scan = scan_process_modules(&target, &HashSet::new(), false).unwrap();
         assert!(scan.iter().any(|process| process.pid == std::process::id()));
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use windows::Win32::System::Threading::{
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
+    #[test]
+    fn read_only_identity_cannot_terminate_and_needs_synchronize() {
+        let pid = std::process::id();
+        let limited = Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION, false).unwrap();
+        let retained = Process::open(
+            pid,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+        )
+        .unwrap();
+        assert!(limited.same_identity(&retained));
+        use std::os::windows::io::BorrowedHandle;
+        let duplicate = |p: &Process| {
+            unsafe { BorrowedHandle::borrow_raw(p.raw().0) }
+                .try_clone_to_owned()
+                .unwrap()
+        };
+        assert!(!Process::is_running(&duplicate(&limited)));
+        assert!(Process::is_running(&duplicate(&retained)));
+        assert!(!limited.can_terminate);
+
+        assert!(!retained.can_terminate);
     }
 }
