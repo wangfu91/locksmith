@@ -1,3 +1,5 @@
+#![cfg(feature = "cli")]
+
 use std::process::Command;
 
 struct TestTree(std::path::PathBuf);

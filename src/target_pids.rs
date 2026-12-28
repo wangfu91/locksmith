@@ -9,7 +9,6 @@ use std::{
     collections::HashSet,
     os::windows::io::{BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
     sync::mpsc,
-    thread,
     time::{Duration, Instant},
 };
 use windows::{
@@ -139,17 +138,16 @@ fn bounded(
 ) -> Lookup {
     let (send, recv) = mpsc::channel();
 
-    if thread::Builder::new()
-        .spawn(move || {
-            let result = job();
-            // Classify by completion time even if the receiver has not timed out yet.
-            let _ = send.send(if Instant::now() < deadline {
-                Reply::Completed(result)
-            } else {
-                Reply::Expired
-            });
-        })
-        .is_err()
+    if crate::workers::spawn_lookup(move || {
+        let result = job();
+        // Classify by completion time even if the receiver has not timed out yet.
+        let _ = send.send(if Instant::now() < deadline {
+            Reply::Completed(result)
+        } else {
+            Reply::Expired
+        });
+    })
+    .is_err()
     {
         return Lookup::default();
     }
@@ -312,6 +310,7 @@ mod compatibility_tests {
 
     #[test]
     fn unavailable_lookup_and_stall_are_distinct() {
+        let _guard = crate::workers::isolate_workers();
         let failed = bounded(Instant::now() + Duration::from_secs(5), || None);
         assert!(!failed.stalled && failed.processes.is_empty());
         let (resume, wait) = mpsc::channel::<()>();

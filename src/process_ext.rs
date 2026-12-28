@@ -19,7 +19,7 @@ use windows::{
             ProcessStatus::{EnumProcessModules, GetMappedFileNameW},
             Threading::{
                 OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
-                PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW, TerminateProcess,
+                PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW,
             },
         },
     },
@@ -36,6 +36,7 @@ use windows::Win32::System::ProcessStatus::GetModuleFileNameExW;
 pub struct Process {
     pub pid: u32,
     handle: Owned<HANDLE>,
+    #[cfg(any(feature = "cli", test))]
     can_terminate: bool,
 }
 
@@ -48,6 +49,7 @@ impl Process {
         Self {
             pid,
             handle: unsafe { Owned::new(HANDLE(handle.into_raw_handle())) },
+            #[cfg(any(feature = "cli", test))]
             can_terminate: false,
         }
     }
@@ -61,6 +63,7 @@ impl Process {
         } else {
             None
         };
+        #[cfg(any(feature = "cli", test))]
         let can_terminate = opened.is_some();
         let raw = match opened {
             Some(handle) => handle,
@@ -70,12 +73,14 @@ impl Process {
         Ok(Self {
             pid,
             handle: unsafe { Owned::new(raw) },
+            #[cfg(any(feature = "cli", test))]
             can_terminate,
         })
     }
 
     /// Compare the retained process objects across scans. Windows may reuse a PID
     /// while the user is deciding whether to proceed.
+    #[cfg(any(feature = "cli", test))]
     pub fn same_identity(&self, other: &Self) -> bool {
         // SAFETY: both owning process handles remain live through the comparison.
         unsafe {
@@ -116,13 +121,15 @@ impl Process {
         Ok(PathBuf::from(OsString::from_wide(&units)))
     }
 
+    #[cfg(any(feature = "cli", test))]
     pub fn terminate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.can_terminate,
             "Termination access was unavailable when the process was discovered"
         );
         // SAFETY: this is the same owned handle used while discovering the match.
-        unsafe { TerminateProcess(self.raw(), 1) }.context("TerminateProcess failed")?;
+        unsafe { windows::Win32::System::Threading::TerminateProcess(self.raw(), 1) }
+            .context("TerminateProcess failed")?;
         Ok(())
     }
 }
