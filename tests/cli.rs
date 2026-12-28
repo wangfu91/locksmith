@@ -16,17 +16,9 @@ impl Drop for TestTree {
 }
 
 fn assert_found_this_process(result: &std::process::Output) {
-    assert_eq!(
-        result.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert!(
-        result.stderr.is_empty(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(0), "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
     let output = String::from_utf8_lossy(&result.stdout);
     assert!(
         output

@@ -1,16 +1,26 @@
 use std::{collections::HashMap, ffi::c_void, path::PathBuf, rc::Rc};
 
 use anyhow::anyhow;
+use std::{
+    collections::VecDeque,
+    os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
 use windows::{
     Wdk::{
         Foundation::{OBJECT_INFORMATION_CLASS, OBJECT_NAME_INFORMATION, ObjectTypeInformation},
         System::SystemInformation::SYSTEM_INFORMATION_CLASS,
     },
     Win32::{
-        Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE},
+        Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_TIMEOUT},
         Storage::FileSystem::{FILE_TYPE_DISK, GetFileType},
         System::{
-            Threading::{GetCurrentProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION},
+            Threading::{
+                GetCurrentProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+                WaitForSingleObject,
+            },
             WindowsProgramming::PUBLIC_OBJECT_TYPE_INFORMATION,
         },
     },
@@ -18,49 +28,249 @@ use windows::{
 };
 
 use crate::string_ext;
-use crate::{nt_ext, path_ext::Target, process_ext::Process};
+use crate::{
+    nt_ext,
+    path_ext::{Matcher, Target},
+    process_ext::Process,
+};
 
-#[derive(Debug)]
-pub struct HandleInfo {
-    pub process: Rc<Process>,
-    pub nt_path: PathBuf,
+#[derive(Default)]
+pub struct HandleScan {
+    pub processes: HashMap<u32, Rc<Process>>,
+    pub timeouts: usize,
+    pub lookup_timeout: bool,
+    pub interrupted: bool,
+    pub unverified: bool,
 }
 
-pub fn enum_handles(kill: bool, target: &Target) -> anyhow::Result<Vec<HandleInfo>> {
+impl HandleScan {
+    fn record_stall(&mut self, target: &Target, kill: bool, budget: &mut Budget) {
+        self.timeouts += 1;
+        budget.charge();
+        if self.timeouts == 1 && !kill && !budget.exhausted() && target.single_link {
+            let supplemental = crate::target_pids::lookup(target, TIMEOUT);
+            // A stalled native query consumes one slot in the same budget.
+            if supplemental.stalled {
+                budget.charge();
+                self.lookup_timeout = true;
+            }
+            for process in supplemental.processes {
+                self.processes
+                    .entry(process.pid)
+                    .or_insert_with(|| Rc::new(process));
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Budget {
+    used: usize,
+}
+impl Budget {
+    pub fn exhausted(&self) -> bool {
+        self.used >= SCAN_LIMIT
+    }
+    fn charge(&mut self) {
+        self.used += 1;
+    }
+}
+pub fn enum_handles(
+    kill: bool,
+    target: &Target,
+    budget: &mut Budget,
+) -> anyhow::Result<HandleScan> {
     const SYSTEM_EXTENDED_HANDLE_INFORMATION: SYSTEM_INFORMATION_CLASS =
         SYSTEM_INFORMATION_CLASS(64);
-    let buffer = nt_ext::nt_query_information_loop(SYSTEM_EXTENDED_HANDLE_INFORMATION)?;
+    if budget.exhausted() {
+        return Ok(HandleScan {
+            interrupted: true,
+            ..Default::default()
+        });
+    }
+    let mut buffer = nt_ext::nt_query_information_loop(SYSTEM_EXTENDED_HANDLE_INFORMATION)?;
     let own_pid = std::process::id() as usize;
     let target_value = target.handle().0 as usize;
     let file_type = file_object_type(handle_entries(&buffer)?, own_pid, target_value);
     let mut cache = HashMap::new();
-    let mut matched = std::collections::HashSet::new();
-    let mut handles = Vec::new();
-    for entry in handle_entries(&buffer)? {
-        if entry.unique_process_id == own_pid && entry.handle_value == target_value {
-            continue; // Our target query handle is not evidence of a locker.
+    let mut worker = None;
+    let mut scan = HandleScan::default();
+    // These keys only filter a fresh snapshot. Duplicate from the retained
+    // process and check the current object, even when a slot was reused.
+    let mut deferred = std::collections::HashSet::new();
+    for revisit in [false, true] {
+        if revisit
+            && deferred
+                .iter()
+                .all(|(pid, _)| scan.processes.contains_key(pid))
+        {
+            break;
         }
-        if !is_file_candidate(entry, file_type) {
-            continue;
+        if revisit {
+            drop(buffer);
+            let Ok(data) = nt_ext::nt_query_information_loop(SYSTEM_EXTENDED_HANDLE_INFORMATION)
+            else {
+                scan.interrupted = true;
+                break;
+            };
+            buffer = data;
         }
-        let Ok(pid) = u32::try_from(entry.unique_process_id) else {
-            continue;
+        let Ok(mut entries) = handle_entries(&buffer) else {
+            scan.interrupted = true;
+            break;
         };
-        if matched.contains(&pid) {
-            continue;
-        }
-        let Some(process) = cached_process(&mut cache, pid, kill) else {
-            continue;
-        };
-        match get_handle_info(entry, process, file_type.is_some()) {
-            Ok(Some(info)) if target.matches(&info.nt_path) => {
-                matched.insert(pid);
-                handles.push(info);
+        loop {
+            let mut pending: Pending = entries
+                .by_ref()
+                .filter_map(|entry| {
+                    if entry.unique_process_id == own_pid
+                        && (kill || revisit || entry.handle_value == target_value)
+                        || !is_file_candidate(entry, file_type)
+                    {
+                        return None;
+                    }
+                    let pid = u32::try_from(entry.unique_process_id).ok()?;
+                    let slot = (pid, entry.handle_value);
+                    if scan.processes.contains_key(&pid) || (revisit && !deferred.contains(&slot)) {
+                        return None;
+                    }
+                    let process = cached_process(&mut cache, pid, kill)?;
+                    Some((slot, duplicate_handle(entry, &process).ok()?))
+                })
+                .take(64)
+                .collect();
+            if pending.is_empty() {
+                break;
             }
-            _ => {}
+            while !pending.is_empty() {
+                if worker.is_none() {
+                    worker = Worker::start(file_type.is_some(), target.matcher.clone()).ok();
+                }
+                let Some(active) = &worker else {
+                    scan.interrupted = true;
+                    return Ok(scan);
+                };
+                let batch = active.run(pending, !revisit && scan.timeouts > 0);
+                scan.unverified |= batch.unverified;
+                deferred.extend(batch.deferred);
+                for pid in batch.results {
+                    scan.processes
+                        .insert(pid, cache[&pid].as_ref().unwrap().clone());
+                }
+                if batch.failed {
+                    scan.interrupted = true;
+                    return Ok(scan);
+                }
+                if batch.current.is_some() {
+                    worker = None;
+                    scan.record_stall(target, kill, budget);
+                    if budget.exhausted() {
+                        scan.interrupted = true;
+                        return Ok(scan);
+                    }
+                }
+                pending = batch.pending;
+                pending.retain(|((id, _), _)| !scan.processes.contains_key(id));
+            }
         }
     }
-    Ok(handles)
+    Ok(scan)
+}
+
+const SCAN_LIMIT: usize = 16;
+const TIMEOUT: Duration = Duration::from_millis(200);
+type Slot = (u32, usize);
+type Pending = VecDeque<(Slot, OwnedHandle)>;
+
+#[derive(Default)]
+struct Batch {
+    pending: Pending,
+    probe: bool,
+    deferred: Vec<Slot>,
+    current: Option<(u32, Instant)>,
+    results: Vec<u32>,
+    failed: bool,
+    unverified: bool,
+}
+
+struct Worker {
+    jobs: mpsc::Sender<Arc<Mutex<Batch>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Worker {
+    fn start(known: bool, matcher: Matcher) -> std::io::Result<Self> {
+        let (jobs, rx) = mpsc::channel::<Arc<Mutex<Batch>>>();
+        let (tx, done) = mpsc::channel();
+        thread::Builder::new().spawn(move || {
+            for job in rx {
+                let mut batch = job.lock().unwrap();
+                while let Some((slot @ (pid, _), handle)) = batch.pending.pop_front() {
+                    // Closing a skipped duplicate also happens outside the lock.
+                    batch.current = Some((pid, Instant::now()));
+                    let skip = batch.results.contains(&pid);
+                    let probe = batch.probe;
+                    drop(batch);
+                    let result = if skip {
+                        drop(handle);
+                        Ok(Query::Skip)
+                    } else {
+                        query(handle, known, probe, &matcher)
+                    };
+                    batch = job.lock().unwrap();
+                    match result {
+                        Ok(Query::Match) => batch.results.push(pid),
+                        Ok(Query::Unverified) => batch.unverified = true,
+                        Ok(Query::Defer) => batch.deferred.push(slot),
+                        _ => {}
+                    }
+                    batch.current = None;
+                }
+                drop(batch);
+                if tx.send(()).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self { jobs, done })
+    }
+    fn run(&self, pending: Pending, probe: bool) -> Batch {
+        let job = Arc::new(Mutex::new(Batch {
+            pending,
+            probe,
+            ..Default::default()
+        }));
+        let mut failed = self.jobs.send(job.clone()).is_err();
+        let mut wait = TIMEOUT;
+        while !failed {
+            match self.done.recv_timeout(wait) {
+                Ok(()) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => failed = true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let mut batch = job.lock().unwrap();
+                    if let Some((_, start)) = batch.current {
+                        wait = TIMEOUT.saturating_sub(start.elapsed());
+                        if !wait.is_zero() {
+                            continue;
+                        }
+                    }
+                    // Atomically reclaim all work except the in-flight handle.
+                    // A late reply can only update the empty, retired batch.
+
+                    let mut retired = std::mem::take(&mut *batch);
+                    retired.failed = retired.current.is_none() && !retired.pending.is_empty();
+                    if !retired.failed && retired.current.is_none() {
+                        drop(batch);
+                        retired.failed = self.done.recv_timeout(TIMEOUT).is_err();
+                    }
+                    return retired;
+                }
+            }
+        }
+        let mut batch = std::mem::take(&mut *job.lock().unwrap());
+        batch.failed = failed;
+        batch
+    }
 }
 
 fn cached_process(
@@ -84,11 +294,10 @@ fn cached_process(
         .clone()
 }
 
-fn get_handle_info(
+fn duplicate_handle(
     entry: SystemHandleTableEntryInfoEx,
-    process: Rc<Process>,
-    known_file_type: bool,
-) -> anyhow::Result<Option<HandleInfo>> {
+    process: &Process,
+) -> windows::core::Result<OwnedHandle> {
     let mut duplicate = HANDLE::default();
     // SAFETY: the retained source process and output pointer are live. A stale
     // snapshot handle value can fail, but never transfers ownership of the source.
@@ -104,15 +313,44 @@ fn get_handle_info(
         )
     }?;
     // SAFETY: successful DuplicateHandle created a new independent owned handle.
-    let duplicate = unsafe { Owned::new(duplicate) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(duplicate.0) })
+}
+
+enum Query {
+    Match,
+    Unverified,
+    Defer,
+    Skip,
+}
+fn query(
+    handle: OwnedHandle,
+    known_file_type: bool,
+    probe: bool,
+    matcher: &Matcher,
+) -> anyhow::Result<Query> {
+    // SAFETY: transfer the sole owner to the windows crate for the query.
+    let duplicate = unsafe { Owned::new(HANDLE(handle.into_raw_handle())) };
     if unsafe { GetFileType(*duplicate) } != FILE_TYPE_DISK {
-        return Ok(None);
+        return Ok(Query::Skip);
     }
     if !known_file_type && !is_handle_type_file(&duplicate)? {
-        return Ok(None);
+        return Ok(Query::Skip);
     }
-    let nt_path = handle_to_nt_path(&duplicate)?;
-    Ok(Some(HandleInfo { process, nt_path }))
+    // A nonsignaled disk handle may have pending I/O. This is only an
+    // ordering hint: retry it without probing on the second pass. A failed
+    // wait (e.g. no SYNCHRONIZE access) falls through to the normal query.
+    if probe && unsafe { WaitForSingleObject(*duplicate, 0) } == WAIT_TIMEOUT {
+        return Ok(Query::Defer);
+    }
+    let path = handle_to_nt_path(&duplicate)?;
+    if !matcher.matches(path) {
+        return Ok(Query::Skip);
+    }
+    Ok(match matcher.accepts_handle(*duplicate) {
+        Ok(true) => Query::Match,
+        Ok(false) => Query::Skip,
+        Err(_) => Query::Unverified,
+    })
 }
 
 fn file_object_type(
@@ -205,6 +443,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stalled_batch_preserves_results_and_leaves_remaining_work_for_replacement() {
+        let executable = std::env::current_exe().unwrap();
+        let open = || OwnedHandle::from(std::fs::File::open(&executable).unwrap());
+        let (jobs, rx) = mpsc::channel::<Arc<Mutex<Batch>>>();
+        let (tx, done) = mpsc::channel();
+        let worker = Worker { jobs, done };
+        let (resume, wait) = mpsc::channel();
+        let old = thread::spawn(move || {
+            let job = rx.recv().unwrap();
+            {
+                let mut batch = job.lock().unwrap();
+                let (first, _) = batch.pending.pop_front().unwrap();
+                batch.results.push(first.0);
+                let (second, _) = batch.pending.pop_front().unwrap();
+                batch.current = Some((second.0, Instant::now()));
+            }
+            wait.recv().unwrap();
+            let mut retired = job.lock().unwrap();
+            assert!(retired.pending.is_empty());
+            retired.results.push(2);
+            assert!(tx.send(()).is_err());
+        });
+        let batch = worker.run(
+            VecDeque::from([((1, 0), open()), ((2, 0), open()), ((3, 0), open())]),
+            false,
+        );
+        drop(worker);
+        resume.send(()).unwrap();
+        old.join().unwrap();
+        assert!(!batch.failed);
+        assert_eq!(batch.current.unwrap().0, 2);
+        assert_eq!(batch.results, vec![1]);
+        let next = Worker::start(true, Target::open(&executable).unwrap().matcher)
+            .unwrap()
+            .run(batch.pending, false);
+        assert_eq!(next.results, [3]);
+    }
+
+    #[test]
+    fn matched_pid_is_skipped_inside_the_batch() {
+        let path = std::env::current_exe().unwrap();
+        let open = || OwnedHandle::from(std::fs::File::open(&path).unwrap());
+        let worker = Worker::start(true, Target::open(&path).unwrap().matcher).unwrap();
+        let batch = worker.run(
+            VecDeque::from([((7, 0), open()), ((7, 0), open()), ((9, 0), open())]),
+            false,
+        );
+        assert!(!batch.failed && batch.current.is_none() && batch.pending.is_empty());
+        assert_eq!(batch.results, [7, 9]);
+    }
+
+    #[test]
+    fn exhausted_budget_is_not_reset_by_confirmation() {
+        let target = Target::open(std::env::current_exe().unwrap()).unwrap();
+        let mut budget = Budget::default();
+        for _ in 0..SCAN_LIMIT {
+            budget.charge();
+        }
+        let scan = enum_handles(true, &target, &mut budget).unwrap();
+        assert!(scan.interrupted && scan.processes.is_empty());
+        assert_eq!(scan.timeouts, 0);
+    }
+
+    #[test]
+    fn stopped_worker_reports_failure() {
+        let (jobs, rx) = mpsc::channel();
+        let (_tx, done) = mpsc::channel();
+        drop(rx);
+        assert!(Worker { jobs, done }.run(Pending::new(), false).failed);
+    }
+
+    #[test]
     fn file_type_filter_uses_live_sample_and_has_a_fallback() {
         let file = SystemHandleTableEntryInfoEx {
             unique_process_id: 17,
@@ -233,15 +543,11 @@ mod tests {
         std::fs::write(&path, b"test").unwrap();
         let result = (|| {
             let target = Target::open(&path)?;
-            let first = enum_handles(false, &target)?;
-            assert!(!first.iter().any(
-                |info| info.process.pid == std::process::id() && target.matches(&info.nt_path)
-            ));
+            let first = enum_handles(false, &target, &mut Budget::default())?.processes;
+            assert!(!first.contains_key(&std::process::id()));
             let held = std::fs::File::open(&path)?;
-            let second = enum_handles(false, &target)?;
-            assert!(second.iter().any(
-                |info| info.process.pid == std::process::id() && target.matches(&info.nt_path)
-            ));
+            let second = enum_handles(false, &target, &mut Budget::default())?.processes;
+            assert!(second.contains_key(&std::process::id()));
             drop(held);
             anyhow::Ok(())
         })();
@@ -297,20 +603,10 @@ mod tests {
         let executable = std::env::current_exe().unwrap();
         let held = std::fs::File::open(&executable).unwrap();
         let target = Target::open(&executable).unwrap();
-        let handle_infos = enum_handles(false, &target).unwrap();
-        assert!(
-            handle_infos
-                .iter()
-                .any(|info| info.process.pid == std::process::id())
-        );
-        assert!(
-            handle_infos
-                .iter()
-                .all(|info| target.matches(&info.nt_path))
-        );
-        let unique: std::collections::HashSet<_> =
-            handle_infos.iter().map(|info| info.process.pid).collect();
-        assert_eq!(unique.len(), handle_infos.len());
+        let handle_infos = enum_handles(false, &target, &mut Budget::default())
+            .unwrap()
+            .processes;
+        assert!(handle_infos.contains_key(&std::process::id()));
         drop(held);
     }
 }

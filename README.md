@@ -40,15 +40,27 @@ Options:
           Print help (see a summary with '-h')
 ```
 
-Processes that cannot be accessed or have already exited are silently skipped, even when running as administrator. Results include only the processes Locksmith could identify; an empty result does not guarantee that the path is unused.
+### Reading the results
+
+Locksmith lists the processes it can identify. It may miss processes that exit during the scan, cannot be accessed, or have pending I/O. A directory scan can miss a process whose only open handle is stalled on a child path.
+
+- If Locksmith finds a match, individual timeouts stay silent.
+- If no match is found and a check timed out, Locksmith warns that the path may still be in use.
+- If scanning stops early or a scan method fails, Locksmith warns even when it found matches. Warnings go to stderr.
+
+### Using `--kill`
+
+Locksmith scans again after you confirm. It only terminates processes from the original list that still match. It checks the process and target identities and requires exact path casing. If confirmation cannot complete, it cancels termination. A process can still release a file between the last check and termination.
+
+Ordinary scans work on NTFS, ReFS, FAT32 and exFAT. Termination requires a reliable 128-bit file ID. If unavailable, as on many FAT32 and exFAT volumes, `--kill` exits before prompting.
 
 ### Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Scan completed. |
+| `0` | Scan completed or you cancelled termination. Individual timeouts may have occurred. |
 | `1` | Operation failed. |
-| `2` | An entire scan method was unavailable, or arguments were invalid. |
+| `2` | Scan incomplete, candidate identity unverifiable, or invalid arguments. |
 
 ### 📝 Examples
 
