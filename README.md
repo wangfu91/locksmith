@@ -25,14 +25,21 @@ cargo install win-locksmith
 
 ## Rust library
 
-The same package provides a read-only Windows API. The default `cli` feature
-keeps `cargo install win-locksmith` working. Library users can leave it enabled
-or disable it to omit `clap` and `colored`. For a local checkout, point the
-dependency at the directory containing this package's Cargo.toml.
+Starting with [0.2.0](CHANGELOG.md), Windows applications can call the
+read-only scanner directly. For library-only use, disable the default
+`cli` feature to skip `clap` and `colored`.
 
 ```toml
 [dependencies]
-win-locksmith = { path = "../locksmith", default-features = false }
+win-locksmith = { version = "0.2", default-features = false }
+```
+
+The API also works with the default features enabled. This keeps
+`cargo install win-locksmith` working for CLI users.
+
+```toml
+[dependencies]
+win-locksmith = "0.2"
 ```
 
 ```rust
@@ -108,6 +115,9 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
 ```
 
 ### Reading the results
@@ -128,9 +138,9 @@ Ordinary scans work on NTFS, ReFS, FAT32 and exFAT. Termination requires a relia
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Scan completed or you cancelled termination. Individual timeouts may have occurred. |
+| `0` | Scan completed, even if you cancelled termination. Individual timeouts may have occurred. |
 | `1` | Operation failed. |
-| `2` | Scan incomplete, candidate identity unverifiable, or invalid arguments. |
+| `2` | Scan incomplete, candidate identity unverifiable, or invalid arguments. Cancelling termination after an incomplete scan still returns `2`. |
 
 ### 📝 Examples
 
