@@ -4,6 +4,34 @@ These observations explain the [scan design](architecture.md). They describe
 one Windows host. System-wide handle counts, permissions and background I/O
 can change between runs, even with the same fixture.
 
+## Run the benchmark
+
+Use Windows with 64-bit Python 3.11 or later and an NTFS temporary directory.
+Run from the repository root on a quiet machine, one driver at a time.
+The [benchmark](../tests/benchmark.py) only runs read-only scans. It creates
+temporary files, hard links and up to 100 synchronous directory watches.
+
+```powershell
+cargo build --release --locked
+$exe = ".\target\release\locksmith.exe"
+python tests/benchmark.py $exe
+```
+
+The default run uses the standard library. For the sampling configuration
+used in the table, install psutil in a virtual environment and run:
+
+```powershell
+python -m venv target/bench-env
+$python = ".\target\bench-env\Scripts\python.exe"
+& $python -m pip install psutil==7.2.2
+& $python tests/benchmark.py $exe --resources
+```
+
+Each CSV row summarizes one scenario. A PID mismatch or unexpected exit code
+stops the run. Check the counts of incomplete scans (`exit_2`) and warnings
+before comparing medians. Resource columns are blank without sampling.
+Use the same driver and options for both binaries when comparing revisions.
+
 ## Release build at `ee67177`
 
 Windows 11 Pro, x64 MSVC, NTFS, Rust 1.100.1. The binary was built from a
@@ -45,6 +73,8 @@ sampled run each. Watch tests included sampling in the timed runs.
 Earlier experiments used local variants of `af63d4c`. Compare variants
 within each experiment only. The isolated measurements below exclude most
 system handles and cannot be compared directly with the table above.
+These historical variants are not shipped. Repeating the isolated comparison
+requires restricting handle enumeration to the fixture process in both builds.
 
 - **Batching.** With the handle scan restricted to the fixture process and
   5,000 extra handles, the median over 12 runs was 170.1 ms for batches and
@@ -56,8 +86,8 @@ system handles and cannot be compared directly with the table above.
 
 ## Repeating the scenarios
 
-The measurements used a local harness. These steps describe the fixtures
-without depending on machine-specific scripts or paths.
+The driver above adapts the original local harness. To recreate its workloads
+independently, use the following fixtures.
 
 1. Build the release binary on Windows. Use a temporary directory on NTFS.
    Keep a file open in a helper process. For the high handle count, open an
@@ -76,3 +106,28 @@ without depending on machine-specific scripts or paths.
 
 Keep aggregate results when sharing a run. Avoid publishing process lists,
 machine names, absolute paths or raw system snapshots.
+
+## Optional regression checks
+
+Use a trusted local build. The following tests exercise `--kill` and are
+separate from the read-only benchmark. Run without Python optimization
+flags so assertions remain enabled.
+
+```powershell
+python tests/stalled_handles.py $exe
+python tests/kill_revalidation.py $exe
+python tests/filesystems.py $exe $env:TEMP --strict
+```
+
+- [Stalled handles](../tests/stalled_handles.py) checks timeouts, hard links
+  and the prompt when the budget is exhausted. It never answers yes.
+- [Revalidation](../tests/kill_revalidation.py) tests cancellation, changes
+  during confirmation and the shared budget. Add `--case-sensitive` to try
+  enabling case sensitivity in a fresh temporary directory using `fsutil`.
+- [File systems](../tests/filesystems.py) accepts one or more writable
+  directories on existing volumes. It creates temporary fixtures without
+  formatting or mounting volumes. With `--strict`, a missed directory watcher
+  fails the test even if the CLI warned that results might be incomplete.
+
+The last two drivers can terminate a disposable Python child. They send
+confirmation only when the displayed list contains exactly that child's PID.
