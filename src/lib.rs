@@ -143,7 +143,7 @@ pub fn scan(path: impl AsRef<Path>) -> Result<ScanReport, ScanError> {
         source: io_error(error),
     })?;
     let mut budget = handle_ext::Budget::default();
-    discover(&target, false, &mut budget).into_report(budget.skip_host)
+    discover(&target, false, &mut budget).into_report()
 }
 
 struct Discovery {
@@ -151,16 +151,14 @@ struct Discovery {
     timeouts: usize,
     unverified: bool,
     interrupted: bool,
+    host_handles_skipped: bool,
     handle_error: Option<anyhow::Error>,
     module_error: Option<anyhow::Error>,
 }
 
 fn discover(target: &path_ext::Target, kill: bool, budget: &mut handle_ext::Budget) -> Discovery {
     let handles = handle_ext::enum_handles(kill, target, budget);
-    let mut known: HashSet<_> = handles
-        .as_ref()
-        .map(|scan| scan.processes.keys().copied().collect())
-        .unwrap_or_default();
+    let mut known: HashSet<_> = handles.processes.keys().copied().collect();
     if kill {
         known.insert(std::process::id());
     }
@@ -170,13 +168,9 @@ fn discover(target: &path_ext::Target, kill: bool, budget: &mut handle_ext::Budg
 
 impl Discovery {
     fn merge(
-        handles: anyhow::Result<handle_ext::HandleScan>,
+        scan: handle_ext::HandleScan,
         modules: anyhow::Result<Vec<Rc<process_ext::Process>>>,
     ) -> Self {
-        let (scan, handle_error) = match handles {
-            Ok(scan) => (scan, None),
-            Err(error) => (Default::default(), Some(error)),
-        };
         let mut matches = scan.processes;
         let module_error = match modules {
             Ok(processes) => {
@@ -192,7 +186,8 @@ impl Discovery {
             timeouts: scan.timeouts + usize::from(scan.lookup_timeout),
             unverified: scan.unverified,
             interrupted: scan.interrupted,
-            handle_error,
+            host_handles_skipped: scan.host_handles_skipped,
+            handle_error: scan.error,
             module_error,
         }
     }
@@ -200,12 +195,13 @@ impl Discovery {
     fn incomplete(&self) -> bool {
         self.handle_error.is_some()
             || self.module_error.is_some()
+            || self.host_handles_skipped
             || self.interrupted
             || self.unverified
     }
 
-    fn into_report(self, host_handles_skipped: bool) -> Result<ScanReport, ScanError> {
-        let incomplete = self.incomplete() || host_handles_skipped;
+    fn into_report(self) -> Result<ScanReport, ScanError> {
+        let incomplete = self.incomplete();
         if let (Some(handles), Some(modules)) = (self.handle_error, self.module_error) {
             return Err(ScanError::ScanFailed {
                 handles: io_error(handles),
@@ -225,7 +221,7 @@ impl Discovery {
             processes,
             timeouts: self.timeouts,
             incomplete,
-            host_handles_skipped,
+            host_handles_skipped: self.host_handles_skipped,
         })
     }
 }
@@ -255,9 +251,15 @@ mod tests {
         let denied = windows::core::Error::from_hresult(windows::Win32::Foundation::E_ACCESSDENIED);
         let handles = anyhow::Error::new(denied).context("enumerating handles");
         let modules = io::Error::from_raw_os_error(87);
-        let error = Discovery::merge(Err(handles), Err(modules.into()))
-            .into_report(false)
-            .unwrap_err();
+        let error = Discovery::merge(
+            HandleScan {
+                error: Some(handles),
+                ..Default::default()
+            },
+            Err(modules.into()),
+        )
+        .into_report()
+        .unwrap_err();
         let ScanError::ScanFailed { handles, modules } = error else {
             panic!("expected both scan failures");
         };
@@ -275,10 +277,16 @@ mod tests {
         let mut handles = HandleScan::default();
         handles.processes.insert(pid, Rc::clone(&owner));
         for discovery in [
-            Discovery::merge(Ok(handles), Err(anyhow::anyhow!("modules unavailable"))),
-            Discovery::merge(Err(anyhow::anyhow!("handles unavailable")), Ok(vec![owner])),
+            Discovery::merge(handles, Err(anyhow::anyhow!("modules unavailable"))),
+            Discovery::merge(
+                HandleScan {
+                    error: Some(anyhow::anyhow!("handles unavailable")),
+                    ..Default::default()
+                },
+                Ok(vec![owner]),
+            ),
         ] {
-            let report = discovery.into_report(false).unwrap();
+            let report = discovery.into_report().unwrap();
             assert!(report.incomplete && report.has_warnings());
             assert_eq!(report.timeouts, 0);
             assert_eq!(report.processes.len(), 1);
@@ -299,11 +307,12 @@ mod tests {
                 timeouts,
                 lookup_timeout,
                 interrupted,
+                host_handles_skipped: skipped,
                 ..Default::default()
             };
-            let report = Discovery::merge(Ok(handles), Ok(vec![]))
-                .into_report(skipped)
-                .unwrap();
+            let discovery = Discovery::merge(handles, Ok(vec![]));
+            assert_eq!(discovery.incomplete(), interrupted || skipped);
+            let report = discovery.into_report().unwrap();
             assert_eq!(report.incomplete, interrupted || skipped);
             assert_eq!(report.host_handles_skipped, skipped);
             assert_eq!(report.timeouts, timeouts + usize::from(lookup_timeout));

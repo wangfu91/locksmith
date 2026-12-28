@@ -249,6 +249,7 @@ fn find_locker(
         timeouts,
         unverified,
         interrupted,
+        host_handles_skipped,
         handle_error,
         module_error,
     } = discovery;
@@ -269,6 +270,11 @@ fn find_locker(
                 "Warning: {stage}: Handle scan stopped unexpectedly. Results may be incomplete."
             );
         }
+    }
+    if host_handles_skipped {
+        eprintln!(
+            "Warning: {stage}: Host process handles were skipped. Results may be incomplete."
+        );
     }
     if module_error.is_some() {
         eprintln!("Warning: {stage}: Could not scan process modules; results may be incomplete.");
@@ -321,6 +327,31 @@ struct ProcessResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_lookup_only_marks_the_cli_partial_when_host_handles_are_needed() {
+        let _guard = crate::workers::isolate_workers();
+        let (resume, wait) = std::sync::mpsc::channel::<()>();
+        crate::workers::spawn_lookup(move || {
+            let _ = wait.recv();
+        })
+        .unwrap();
+        let cli = Cli {
+            path: std::env::current_exe().unwrap(),
+            kill: false,
+        };
+        let result = find_locker(&cli, &mut handle_ext::Budget::default(), "scan").unwrap();
+        assert!(result.processes.contains_key(&std::process::id()));
+        assert_eq!(scan_status(result.partial), ExitCode::from(2));
+        assert!(!result.should_warn_timeout());
+
+        let kill = Cli { kill: true, ..cli };
+        let confirmation =
+            find_locker(&kill, &mut handle_ext::Budget::default(), "confirmation").unwrap();
+        drop(resume);
+        assert!(!confirmation.processes.contains_key(&std::process::id()));
+        assert_eq!(scan_status(confirmation.partial), ExitCode::SUCCESS);
+    }
 
     #[test]
     fn display_metadata_failure_preserves_confirmed_match() {

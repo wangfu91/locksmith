@@ -42,18 +42,23 @@ pub struct HandleScan {
     pub timeouts: usize,
     pub lookup_timeout: bool,
     pub interrupted: bool,
+    /// Host handles were needed but worker duplicates could not be excluded reliably.
+    pub host_handles_skipped: bool,
+    /// A stage failure can occur after the snapshot has already exposed a coverage gap.
+    pub error: Option<anyhow::Error>,
     /// A matching handle could not be verified for termination.
     pub unverified: bool,
 }
 
 impl HandleScan {
-    fn start_failed(mut self, error: std::io::Error) -> anyhow::Result<Self> {
+    fn start_failed(mut self, error: std::io::Error) -> Self {
         // Only a stall can require a replacement worker. Preserve prior results.
         if self.timeouts == 0 && error.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(error.into());
+            self.error = Some(error.into());
+        } else {
+            self.interrupted = true;
         }
-        self.interrupted = true;
-        Ok(self)
+        self
     }
 
     fn record_stall(&mut self, target: &Target, kill: bool, budget: &mut Budget) {
@@ -80,7 +85,6 @@ impl HandleScan {
 #[derive(Default)]
 pub struct Budget {
     used: usize,
-    pub skip_host: bool,
 }
 impl Budget {
     pub fn exhausted(&self) -> bool {
@@ -130,38 +134,37 @@ fn file_snapshot(target_value: usize) -> anyhow::Result<FileSnapshot> {
 // If a worker releases a duplicate during the snapshot, its number may
 // already belong to the application. Retry once, preserving non-host slots.
 fn handle_snapshot<T>(
+    scan: &mut HandleScan,
     check_host: bool,
     mut query: impl FnMut() -> anyhow::Result<T>,
     mut duplicates: impl FnMut() -> Option<Vec<usize>>,
 ) -> anyhow::Result<(T, Option<Vec<usize>>)> {
-    if !check_host {
+    if !check_host || scan.host_handles_skipped {
         return Ok((query()?, None));
     }
     let before = duplicates();
     let first = query()?;
     let after = duplicates();
-    if before == after || after.is_none() {
-        return Ok((first, after));
-    }
-    let Ok(fresh) = query() else {
-        return Ok((first, None));
+    let (snapshot, excluded) = if before == after || after.is_none() {
+        (first, after)
+    } else if let Ok(fresh) = query() {
+        let current = duplicates();
+        (fresh, if current == after { current } else { None })
+    } else {
+        (first, None)
     };
-    let current = duplicates();
-    Ok((fresh, if current == after { current } else { None }))
+    scan.host_handles_skipped = excluded.is_none();
+    Ok((snapshot, excluded))
 }
 
 /// Find processes with handles matching the target. A read-only scan may also
 /// use the target itself to recover matches missed by a stalled query.
-pub fn enum_handles(
-    kill: bool,
-    target: &Target,
-    budget: &mut Budget,
-) -> anyhow::Result<HandleScan> {
+pub fn enum_handles(kill: bool, target: &Target, budget: &mut Budget) -> HandleScan {
     if budget.exhausted() {
-        return Ok(HandleScan {
+        return HandleScan {
             interrupted: true,
             ..Default::default()
-        });
+        };
     }
     let own_pid = std::process::id();
     let target_value = target.handle().0 as usize;
@@ -180,22 +183,24 @@ pub fn enum_handles(
             break;
         }
         let check_host = !kill
-            && !budget.skip_host
             && !scan.processes.contains_key(&own_pid)
             && (pass == Pass::Initial || deferred.iter().any(|&(pid, _)| pid == own_pid));
         let (snapshot, excluded) = match handle_snapshot(
+            &mut scan,
             check_host,
             || file_snapshot(target_value),
             crate::workers::worker_handles_to_exclude,
         ) {
             Ok(result) => result,
-            Err(error) if pass == Pass::Initial => return Err(error),
+            Err(error) if pass == Pass::Initial => {
+                scan.error = Some(error);
+                return scan;
+            }
             Err(_) => {
                 scan.interrupted = true;
                 break;
             }
         };
-        budget.skip_host |= check_host && excluded.is_none();
         let mut entries = snapshot.slots.into_iter();
         loop {
             let mut pending: Pending = entries
@@ -240,14 +245,14 @@ pub fn enum_handles(
                 }
                 if batch.failed {
                     scan.interrupted = true;
-                    return Ok(scan);
+                    return scan;
                 }
                 if batch.current.is_some() {
                     worker = None;
                     scan.record_stall(target, kill, budget);
                     if budget.exhausted() {
                         scan.interrupted = true;
-                        return Ok(scan);
+                        return scan;
                     }
                 }
                 pending = batch.pending;
@@ -255,7 +260,7 @@ pub fn enum_handles(
             }
         }
     }
-    Ok(scan)
+    scan
 }
 
 /// Maximum handles per dispatch. Batching reduces channel traffic.
@@ -546,13 +551,20 @@ mod tests {
         ] {
             let mut slots = states.into_iter();
             let mut snapshots = [1, 2].into_iter();
+            let mut scan = HandleScan::default();
+            let check_host = slots.len() > 0;
             let result = handle_snapshot(
-                slots.len() > 0,
+                &mut scan,
+                check_host,
                 || Ok(snapshots.next().unwrap()),
                 || slots.next().unwrap(),
             )
             .unwrap();
             assert_eq!(result, expected);
+            assert_eq!(
+                scan.host_handles_skipped,
+                check_host && expected.1.is_none()
+            );
             assert_eq!(snapshots.len(), 2 - expected.0);
             assert!(slots.next().is_none());
         }
@@ -562,10 +574,26 @@ mod tests {
     fn failed_retry_keeps_first_snapshot_and_skips_host() {
         let mut slots = [Some(vec![42]), Some(vec![])].into_iter();
         let mut results = [Ok(1), Err(anyhow!("retry failed"))].into_iter();
-        let result =
-            handle_snapshot(true, || results.next().unwrap(), || slots.next().unwrap()).unwrap();
+        let mut scan = HandleScan::default();
+        let result = handle_snapshot(
+            &mut scan,
+            true,
+            || results.next().unwrap(),
+            || slots.next().unwrap(),
+        )
+        .unwrap();
         assert_eq!(result, (1, None));
         assert!(results.next().is_none());
+        assert!(scan.host_handles_skipped);
+        let deferred = handle_snapshot(
+            &mut scan,
+            true,
+            || Ok(2),
+            || panic!("must not retry host handles"),
+        )
+        .unwrap();
+        assert_eq!(deferred, (2, None));
+        assert!(scan.host_handles_skipped);
     }
 
     #[test]
@@ -573,21 +601,27 @@ mod tests {
         let denied = || std::io::Error::from_raw_os_error(5);
         let failed = HandleScan::default().start_failed(denied());
         let error = crate::Discovery::merge(failed, Err(anyhow!("modules")))
-            .into_report(false)
+            .into_report()
             .unwrap_err();
         assert!(
             matches!(error, crate::ScanError::ScanFailed { handles, .. } if handles.raw_os_error() == Some(5))
         );
-        let busy = HandleScan::default()
-            .start_failed(std::io::ErrorKind::WouldBlock.into())
-            .unwrap();
+        let skipped = HandleScan {
+            host_handles_skipped: true,
+            ..Default::default()
+        }
+        .start_failed(denied());
+        let discovery = crate::Discovery::merge(skipped, Ok(vec![]));
+        assert!(discovery.handle_error.is_some());
+        let report = discovery.into_report().unwrap();
+        assert!(report.host_handles_skipped && report.incomplete);
+        let busy = HandleScan::default().start_failed(std::io::ErrorKind::WouldBlock.into());
         assert!(busy.interrupted);
         let partial = HandleScan {
             timeouts: 1,
             ..Default::default()
         }
-        .start_failed(denied())
-        .unwrap();
+        .start_failed(denied());
         assert!(partial.interrupted);
         assert_eq!(partial.timeouts, 1);
     }
@@ -653,7 +687,7 @@ mod tests {
         for _ in 0..SCAN_LIMIT {
             budget.charge();
         }
-        let scan = enum_handles(true, &target, &mut budget).unwrap();
+        let scan = enum_handles(true, &target, &mut budget);
         assert!(scan.interrupted && scan.processes.is_empty());
         assert_eq!(scan.timeouts, 0);
     }
@@ -696,11 +730,17 @@ mod tests {
         std::fs::write(&path, b"test").unwrap();
         let result = (|| {
             let target = Target::open(&path)?;
-            let first = enum_handles(false, &target, &mut Budget::default())?.processes;
-            assert!(!first.contains_key(&std::process::id()));
+            let first = enum_handles(false, &target, &mut Budget::default());
+            if let Some(error) = first.error {
+                return Err(error);
+            }
+            assert!(!first.processes.contains_key(&std::process::id()));
             let held = std::fs::File::open(&path)?;
-            let second = enum_handles(false, &target, &mut Budget::default())?.processes;
-            assert!(second.contains_key(&std::process::id()));
+            let second = enum_handles(false, &target, &mut Budget::default());
+            if let Some(error) = second.error {
+                return Err(error);
+            }
+            assert!(second.processes.contains_key(&std::process::id()));
             drop(held);
             anyhow::Ok(())
         })();
@@ -757,10 +797,9 @@ mod tests {
         let executable = std::env::current_exe().unwrap();
         let held = std::fs::File::open(&executable).unwrap();
         let target = Target::open(&executable).unwrap();
-        let handle_infos = enum_handles(false, &target, &mut Budget::default())
-            .unwrap()
-            .processes;
-        assert!(handle_infos.contains_key(&std::process::id()));
+        let scan = enum_handles(false, &target, &mut Budget::default());
+        assert!(scan.error.is_none());
+        assert!(scan.processes.contains_key(&std::process::id()));
         drop(held);
     }
 }
