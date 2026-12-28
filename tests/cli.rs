@@ -81,15 +81,45 @@ fn cancelling_kill_keeps_the_file_owner_running() {
 
 #[test]
 fn missing_path_is_an_operational_failure() {
-    let path =
-        std::env::temp_dir().join(format!("locksmith-does-not-exist-{}", std::process::id()));
-    assert!(!path.exists());
-    let result = Command::new(env!("CARGO_BIN_EXE_locksmith"))
-        .arg(path)
-        .output()
-        .unwrap();
-    assert_eq!(result.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&result.stderr).contains("Path does not exist"));
+    let tree = TestTree::new("missing");
+    let missing = tree.0.join("missing");
+    for path in [missing.clone(), missing.join("child.txt")] {
+        let result = Command::new(env!("CARGO_BIN_EXE_locksmith"))
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.starts_with(&format!("Error: Path does not exist: {}", path.display())),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn invalid_names_and_opened_devices_are_not_missing_paths() {
+    let tree = TestTree::new("invalid");
+    for (path, message) in [
+        (tree.0.join("invalid|name"), "Failed to open target"),
+        (
+            std::path::PathBuf::from(r"\\.\NUL"),
+            "Target is not a disk file or directory",
+        ),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_locksmith"))
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.starts_with(&format!("Error: {message}: {}", path.display())),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]

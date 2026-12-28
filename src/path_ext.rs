@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use windows::{
+    Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND},
     Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -38,6 +39,17 @@ pub struct Target {
     handle: Owned<windows::Win32::Foundation::HANDLE>,
 }
 
+fn open_error(path: &Path, error: windows::core::Error) -> anyhow::Error {
+    let message = if error.code() == ERROR_FILE_NOT_FOUND.into()
+        || error.code() == ERROR_PATH_NOT_FOUND.into()
+    {
+        "Path does not exist"
+    } else {
+        "Failed to open target"
+    };
+    anyhow::Error::new(error).context(format!("{message}: {}", path.display()))
+}
+
 impl Target {
     pub fn open(win32_path: impl AsRef<Path>) -> anyhow::Result<Self> {
         Self::open_until(win32_path.as_ref(), None)
@@ -55,6 +67,7 @@ impl Target {
             Ok::<_, anyhow::Error>(())
         };
         check()?;
+        // SAFETY: the path remains live for the call and no optional pointers are supplied.
         let handle = unsafe {
             CreateFileW(
                 &HSTRING::from(win32_path),
@@ -64,8 +77,9 @@ impl Target {
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS,
                 None,
-            )?
-        };
+            )
+        }
+        .map_err(|error| open_error(win32_path, error))?;
 
         if handle.is_invalid() {
             return Err(anyhow!("CreateFileW failed"));
@@ -77,16 +91,20 @@ impl Target {
         check()?;
         let file_type = unsafe { GetFileType(*safe_handle) };
         if file_type != FILE_TYPE_DISK {
-            return Err(anyhow!("file_type != FILE_TYPE_DISK"));
+            return Err(anyhow!(
+                "Target is not a disk file or directory: {}",
+                win32_path.display()
+            ));
         }
 
         check()?;
-        let nt_path = handle_to_nt_path(&safe_handle)?;
+        let nt_path = handle_to_nt_path(&safe_handle)
+            .with_context(|| format!("Failed to resolve NT path: {}", win32_path.display()))?;
         anyhow::ensure!(!nt_path.as_os_str().is_empty(), "Target has no native path");
         check()?;
         let mut information = BY_HANDLE_FILE_INFORMATION::default();
         unsafe { GetFileInformationByHandle(*safe_handle, &mut information) }
-            .context("Cannot query target attributes")?;
+            .with_context(|| format!("Cannot query target attributes: {}", win32_path.display()))?;
         let reference = nt_path.as_os_str().encode_wide().collect();
         Ok(Self {
             requested_path: win32_path.to_owned(),
@@ -223,6 +241,26 @@ fn matches_wide(reference: &[u16], subject: &[u16]) -> bool {
 mod tests {
     use super::*;
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+    #[test]
+    fn open_failures_keep_the_native_cause_and_distinguish_missing_paths() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+        let path = Path::new("fixture.txt");
+        for (code, message) in [
+            (ERROR_FILE_NOT_FOUND, "Path does not exist"),
+            (ERROR_PATH_NOT_FOUND, "Path does not exist"),
+            (ERROR_ACCESS_DENIED, "Failed to open target"),
+            (ERROR_SHARING_VIOLATION, "Failed to open target"),
+        ] {
+            let native = windows::core::Error::from_hresult(code.into());
+            let error = open_error(path, native.clone());
+            assert_eq!(
+                format!("{error:#}"),
+                format!("{message}: fixture.txt: {native}")
+            );
+            assert_eq!(crate::io_error(error).raw_os_error(), Some(code.0 as i32));
+        }
+    }
 
     #[test]
     fn files_match_exact_paths_and_directories_include_descendants() {

@@ -237,15 +237,7 @@ fn find_locker(
         return Err(anyhow::anyhow!("Path cannot be empty"));
     }
 
-    if !reference_path.exists() {
-        return Err(anyhow::anyhow!(
-            "Path does not exist: {}",
-            reference_path.display()
-        ));
-    }
-
-    let mut target = path_ext::Target::open(reference_path)
-        .with_context(|| "Failed to convert Win32 path to NT path")?;
+    let mut target = path_ext::Target::open(reference_path)?;
 
     if cli.kill {
         target.prepare_kill()?;

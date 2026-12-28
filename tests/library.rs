@@ -20,18 +20,20 @@ fn missing_target_preserves_path_and_windows_error() {
             .unwrap()
             .as_nanos()
     ));
-    let error = scan(&path).unwrap_err();
-    assert!(std::error::Error::source(&error).is_some());
-    match error {
-        ScanError::Target {
-            path: reported,
-            source,
-        } => {
-            assert_eq!(reported, path);
-            assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
-            assert_eq!(source.raw_os_error(), Some(2));
+    for (path, code) in [(path.clone(), 2), (path.join("child.txt"), 3)] {
+        let error = scan(&path).unwrap_err();
+        assert!(std::error::Error::source(&error).is_some());
+        match error {
+            ScanError::Target {
+                path: reported,
+                source,
+            } => {
+                assert_eq!(reported, path);
+                assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+                assert_eq!(source.raw_os_error(), Some(code));
+            }
+            other => panic!("unexpected error: {other}"),
         }
-        other => panic!("unexpected error: {other}"),
     }
 }
 
