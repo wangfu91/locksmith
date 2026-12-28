@@ -172,6 +172,33 @@ fn receive(recv: &mpsc::Receiver<Reply>, deadline: Instant) -> Lookup {
         _ => Lookup::default(),
     }
 }
+
+fn open_candidates(first: HashSet<u32>, deadline: Instant) -> Option<Vec<(u32, OwnedHandle)>> {
+    if first.is_empty() || first.len() > 1024 {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    for pid in first {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        // SAFETY: request query and synchronization only, never termination.
+        if let Ok(h) = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+        } {
+            candidates.push((pid, unsafe { OwnedHandle::from_raw_handle(h.0) }));
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    Some(candidates)
+}
+
 pub fn lookup(target: &Target, timeout: Duration) -> Lookup {
     // SAFETY: the target owns the source through duplication. Only the
     // independent duplicate crosses the worker boundary.
@@ -190,28 +217,7 @@ pub fn lookup(target: &Target, timeout: Duration) -> Lookup {
         let original = unsafe { Owned::new(HANDLE(original.into_raw_handle())) };
         let id = identity(*original, deadline)?;
         let first = query(*original, deadline)?;
-        if first.is_empty() || first.len() > 1024 {
-            return None;
-        }
-        let mut candidates = Vec::new();
-        for pid in first {
-            if Instant::now() >= deadline {
-                return None;
-            }
-            // SAFETY: request query and synchronization only, never termination.
-            if let Ok(h) = unsafe {
-                OpenProcess(
-                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                    false,
-                    pid,
-                )
-            } {
-                candidates.push((pid, unsafe { OwnedHandle::from_raw_handle(h.0) }));
-            }
-        }
-        if candidates.is_empty() {
-            return None;
-        }
+        let mut candidates = open_candidates(first, deadline)?;
         // Query the current path independently. Reject renamed originals even
         // when a replacement happens to occupy the same FAT directory slot.
         let fresh = open_matching(&path, &id, &name, deadline)?;

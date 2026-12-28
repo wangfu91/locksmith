@@ -75,6 +75,13 @@ impl Budget {
         self.used += 1;
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    Initial,
+    Deferred,
+}
+
 pub fn enum_handles(
     kill: bool,
     target: &Target,
@@ -98,15 +105,15 @@ pub fn enum_handles(
     // These keys only filter a fresh snapshot. Duplicate from the retained
     // process and check the current object, even when a slot was reused.
     let mut deferred = std::collections::HashSet::new();
-    for revisit in [false, true] {
-        if revisit
+    for pass in [Pass::Initial, Pass::Deferred] {
+        if pass == Pass::Deferred
             && deferred
                 .iter()
                 .all(|(pid, _)| scan.processes.contains_key(pid))
         {
             break;
         }
-        if revisit {
+        if pass == Pass::Deferred {
             drop(buffer);
             let Ok(data) = nt_ext::nt_query_information_loop(SYSTEM_EXTENDED_HANDLE_INFORMATION)
             else {
@@ -123,21 +130,22 @@ pub fn enum_handles(
             let mut pending: Pending = entries
                 .by_ref()
                 .filter_map(|entry| {
-                    if entry.unique_process_id == own_pid
-                        && (kill || revisit || entry.handle_value == target_value)
-                        || !is_file_candidate(entry, file_type)
-                    {
+                    let skip_own_handle = entry.unique_process_id == own_pid
+                        && (kill || pass == Pass::Deferred || entry.handle_value == target_value);
+                    if skip_own_handle || !is_file_candidate(entry, file_type) {
                         return None;
                     }
                     let pid = u32::try_from(entry.unique_process_id).ok()?;
                     let slot = (pid, entry.handle_value);
-                    if scan.processes.contains_key(&pid) || (revisit && !deferred.contains(&slot)) {
+                    if scan.processes.contains_key(&pid)
+                        || (pass == Pass::Deferred && !deferred.contains(&slot))
+                    {
                         return None;
                     }
                     let process = cached_process(&mut cache, pid, kill)?;
                     Some((slot, duplicate_handle(entry, &process).ok()?))
                 })
-                .take(64)
+                .take(BATCH_SIZE)
                 .collect();
             if pending.is_empty() {
                 break;
@@ -150,7 +158,8 @@ pub fn enum_handles(
                     scan.interrupted = true;
                     return Ok(scan);
                 };
-                let batch = active.run(pending, !revisit && scan.timeouts > 0);
+                let probe = pass == Pass::Initial && scan.timeouts > 0;
+                let batch = active.run(pending, probe);
                 scan.unverified |= batch.unverified;
                 deferred.extend(batch.deferred);
                 for pid in batch.results {
@@ -177,6 +186,7 @@ pub fn enum_handles(
     Ok(scan)
 }
 
+const BATCH_SIZE: usize = 64;
 const SCAN_LIMIT: usize = 16;
 const TIMEOUT: Duration = Duration::from_millis(200);
 type Slot = (u32, usize);

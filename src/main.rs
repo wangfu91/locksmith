@@ -74,72 +74,58 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
     let start = Instant::now();
     let mut budget = handle_ext::Budget::default();
     let scan = find_locker(cli, &mut budget, "scan")?;
-    if scan.processes.is_empty() {
-        if !scan.partial && !scan.timed_out {
-            eprintln!("No locker found");
-        }
-    } else {
-        println!(
-            "Found {} locker(s) in {:.2}s:\n",
-            scan.processes.len(),
-            start.elapsed().as_secs_f64()
-        );
-        let mut results: Vec<_> = scan.processes.values().collect();
-        results.sort_by_key(|result| result.pid);
-        for result in results {
-            println!(
-                "pid: {}\nname: {}\npath: {}\n",
-                result.pid,
-                result.name.to_string_lossy(),
-                result.path.display()
-            );
-        }
-        if cli.kill {
-            if scan.unverified {
-                return Ok(scan_status(true));
-            }
-            if budget.exhausted() {
-                eprintln!("Scan budget exhausted. Cannot revalidate. No processes terminated.");
-                return Ok(scan_status(true));
-            }
-            println!(
-                "{}",
-                "WARNING: Forcefully terminating these processes can cause data loss."
-                    .bold()
-                    .yellow()
-            );
-            if confirm_termination(&mut io::stdin().lock(), &mut io::stdout().lock())? {
-                // Re-scan after user interaction. Never terminate a newly discovered PID.
-                let fresh = find_locker(cli, &mut budget, "confirmation")?;
-                scan.target.verify_identity(&fresh.target)?;
-                if fresh.partial {
-                    eprintln!("Confirmation scan incomplete. No processes terminated.");
-                    return Ok(scan_status(true));
-                }
-
-                let report = kill_processes(&scan.processes, &fresh.processes, &scan.target);
-                for (pid, error) in &report.failures {
-                    eprintln!("Failed to terminate PID {pid}: {error}");
-                }
-                println!(
-                    "Termination requested successfully for {} process(es).",
-                    report.succeeded
-                );
-                anyhow::ensure!(
-                    report.failures.is_empty(),
-                    "Failed to terminate {} process(es)",
-                    report.failures.len()
-                );
-            } else {
-                println!("Operation cancelled by user.");
-            }
-        }
+    scan.print_results(start.elapsed());
+    if !cli.kill || scan.processes.is_empty() {
+        return Ok(scan_status(scan.partial));
     }
-    Ok(scan_status(scan.partial))
+    confirm_and_terminate(cli, &scan, &mut budget)
 }
 
-fn warn_timeout(timed_out: bool, empty: bool, partial: bool) -> bool {
-    timed_out && empty && !partial
+fn confirm_and_terminate(
+    cli: &Cli,
+    scan: &ScanResult,
+    budget: &mut handle_ext::Budget,
+) -> anyhow::Result<ExitCode> {
+    if scan.unverified {
+        return Ok(scan_status(true));
+    }
+    if budget.exhausted() {
+        eprintln!("Scan budget exhausted. Cannot revalidate. No processes terminated.");
+        return Ok(scan_status(true));
+    }
+    println!(
+        "{}",
+        "WARNING: Forcefully terminating these processes can cause data loss."
+            .bold()
+            .yellow()
+    );
+    if !confirm_termination(&mut io::stdin().lock(), &mut io::stdout().lock())? {
+        println!("Operation cancelled by user.");
+        return Ok(scan_status(scan.partial));
+    }
+
+    // Re-scan after user interaction. Never terminate a newly discovered PID.
+    let fresh = find_locker(cli, budget, "confirmation")?;
+    scan.target.verify_identity(&fresh.target)?;
+    if fresh.partial {
+        eprintln!("Confirmation scan incomplete. No processes terminated.");
+        return Ok(scan_status(true));
+    }
+
+    let report = kill_processes(&scan.processes, &fresh.processes, &scan.target);
+    for (pid, error) in &report.failures {
+        eprintln!("Failed to terminate PID {pid}: {error}");
+    }
+    println!(
+        "Termination requested successfully for {} process(es).",
+        report.succeeded
+    );
+    anyhow::ensure!(
+        report.failures.is_empty(),
+        "Failed to terminate {} process(es)",
+        report.failures.len()
+    );
+    Ok(scan_status(scan.partial))
 }
 
 fn scan_status(partial: bool) -> ExitCode {
@@ -208,6 +194,36 @@ struct ScanResult {
     unverified: bool,
     processes: HashMap<u32, ProcessResult>,
     partial: bool,
+}
+
+impl ScanResult {
+    fn should_warn_timeout(&self) -> bool {
+        self.timed_out && self.processes.is_empty() && !self.partial
+    }
+
+    fn print_results(&self, elapsed: std::time::Duration) {
+        if self.processes.is_empty() {
+            if !self.partial && !self.timed_out {
+                eprintln!("No locker found");
+            }
+            return;
+        }
+        println!(
+            "Found {} locker(s) in {:.2}s:\n",
+            self.processes.len(),
+            elapsed.as_secs_f64()
+        );
+        let mut results: Vec<_> = self.processes.values().collect();
+        results.sort_by_key(|result| result.pid);
+        for result in results {
+            println!(
+                "pid: {}\nname: {}\npath: {}\n",
+                result.pid,
+                result.name.to_string_lossy(),
+                result.path.display()
+            );
+        }
+    }
 }
 
 fn find_locker(
@@ -284,18 +300,19 @@ fn find_locker(
             partial = true;
         }
     }
-    if warn_timeout(timed_out, matches.is_empty(), partial) {
-        eprintln!(
-            "Warning: {stage}: Some checks timed out. A process may still be using this path."
-        );
-    }
-    Ok(ScanResult {
+    let result = ScanResult {
         target,
         timed_out,
         unverified,
         processes: describe_matches(matches, |process| process.image_path()),
         partial,
-    })
+    };
+    if result.should_warn_timeout() {
+        eprintln!(
+            "Warning: {stage}: Some checks timed out. A process may still be using this path."
+        );
+    }
+    Ok(result)
 }
 
 fn describe_matches(
@@ -401,8 +418,28 @@ mod tests {
 
 #[test]
 fn individual_timeouts_only_warn_for_empty_completed_scans() {
-    assert!(warn_timeout(true, true, false));
-    assert!(!warn_timeout(true, false, false));
-    assert!(!warn_timeout(false, true, false));
-    assert!(!warn_timeout(true, true, true));
+    let path = std::env::current_exe().unwrap();
+    let mut scan = ScanResult {
+        target: path_ext::Target::open(path).unwrap(),
+        timed_out: false,
+        partial: false,
+        unverified: false,
+        processes: HashMap::new(),
+    };
+    assert!(!scan.should_warn_timeout());
+    scan.timed_out = true;
+    assert!(scan.should_warn_timeout());
+    scan.partial = true;
+    assert!(!scan.should_warn_timeout());
+
+    scan.partial = false;
+    let pid = std::process::id();
+    let process = process_ext::Process::open(
+        pid,
+        windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+        false,
+    )
+    .unwrap();
+    scan.processes = describe_matches(HashMap::from([(pid, Rc::new(process))]), |p| p.image_path());
+    assert!(!scan.should_warn_timeout());
 }
