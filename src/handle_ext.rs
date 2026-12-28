@@ -29,7 +29,7 @@ use windows::{
 use crate::string_ext;
 use crate::{
     nt_ext,
-    path_ext::{Matcher, Target},
+    path_ext::{Matcher, ScanMode, Target},
     process_ext::Process,
 };
 
@@ -81,10 +81,14 @@ impl HandleScan {
     }
 
     /// Charges the shared budget and tries one supplemental lookup on the first eligible stall.
-    fn record_stall(&mut self, target: &Target, kill: bool, budget: &mut Budget) {
+    fn record_stall(&mut self, target: &Target, budget: &mut Budget) {
         self.timeouts += 1;
         budget.charge();
-        if self.timeouts == 1 && !kill && !budget.exhausted() && target.single_link {
+        if self.timeouts == 1
+            && target.scan_mode().allows_supplemental_lookup()
+            && !budget.exhausted()
+            && target.single_link
+        {
             let supplemental = crate::file_holders::lookup(target, TIMEOUT);
             // A stalled native query consumes one slot in the same budget.
             if supplemental.stalled {
@@ -180,7 +184,7 @@ fn handle_snapshot<T>(
 
 /// Find processes with handles matching the target. A read-only scan may also
 /// use the target itself to recover matches missed by a stalled query.
-pub fn enum_handles(kill: bool, target: &Target, budget: &mut Budget) -> HandleScan {
+pub fn enum_handles(target: &Target, budget: &mut Budget) -> HandleScan {
     if budget.exhausted() {
         return HandleScan {
             interrupted: true,
@@ -203,7 +207,7 @@ pub fn enum_handles(kill: bool, target: &Target, budget: &mut Budget) -> HandleS
         {
             break;
         }
-        let check_host = !kill
+        let check_host = target.scan_mode().includes_host()
             && !scan.processes.contains_key(&own_pid)
             && (pass == Pass::Initial || deferred.iter().any(|&(pid, _)| pid == own_pid));
         let (snapshot, excluded) = match handle_snapshot(
@@ -228,7 +232,7 @@ pub fn enum_handles(kill: bool, target: &Target, budget: &mut Budget) -> HandleS
             own_pid,
             target_value,
             excluded,
-            kill,
+            mode: target.scan_mode(),
             reclaimed: Pending::new(),
         };
         while let Some(pending) = batcher.next_batch(&scan, &deferred, &mut cache) {
@@ -244,7 +248,7 @@ pub fn enum_handles(kill: bool, target: &Target, budget: &mut Budget) -> HandleS
                 BatchStatus::Completed => {}
                 BatchStatus::Stalled => {
                     worker = None;
-                    scan.record_stall(target, kill, budget);
+                    scan.record_stall(target, budget);
                     if budget.exhausted() {
                         scan.interrupted = true;
                         return scan;
@@ -283,7 +287,7 @@ struct HandleBatcher {
     target_value: usize,
     /// `None` excludes the entire host process for this pass.
     excluded: Option<Vec<usize>>,
-    kill: bool,
+    mode: ScanMode,
     reclaimed: Pending,
 }
 
@@ -322,7 +326,7 @@ impl HandleBatcher {
             if self.should_exclude(slot, scan, deferred) {
                 continue;
             }
-            let Some(process) = cached_process(cache, pid, self.kill) else {
+            let Some(process) = cached_process(cache, pid, self.mode) else {
                 continue;
             };
             if let Ok(handle) = duplicate_handle(value, &process) {
@@ -492,7 +496,7 @@ impl Worker {
 }
 
 /// Caches the open result for each PID after trying the preferred and fallback rights.
-fn cached_process(cache: &mut ProcessCache, pid: u32, kill: bool) -> Option<Rc<Process>> {
+fn cached_process(cache: &mut ProcessCache, pid: u32, mode: ScanMode) -> Option<Rc<Process>> {
     cache
         .entry(pid)
         .or_insert_with(|| {
@@ -500,9 +504,9 @@ fn cached_process(cache: &mut ProcessCache, pid: u32, kill: bool) -> Option<Rc<P
             let opened = Process::open(
                 pid,
                 PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION,
-                kill,
+                mode,
             )
-            .or_else(|_| Process::open(pid, PROCESS_DUP_HANDLE, kill));
+            .or_else(|_| Process::open(pid, PROCESS_DUP_HANDLE, mode));
             // Inaccessible and exited processes are routine during a system scan.
             opened.ok().map(Rc::new)
         })
@@ -663,7 +667,7 @@ mod tests {
             own_pid: std::process::id(),
             target_value: 0,
             excluded: Some(vec![]),
-            kill: false,
+            mode: ScanMode::ReadOnly,
             reclaimed: Pending::new(),
         }
     }
@@ -711,7 +715,7 @@ mod tests {
         assert!(batches.should_exclude((other, 8), &scan, &deferred));
         assert!(batches.should_exclude((host, 9), &scan, &deferred));
         assert!(!batches.should_exclude((host, 8), &scan, &deferred));
-        let owner = cached_process(&mut ProcessCache::new(), host, false).unwrap();
+        let owner = cached_process(&mut ProcessCache::new(), host, ScanMode::ReadOnly).unwrap();
         scan.processes.insert(host, owner);
         assert!(batches.should_exclude((host, 8), &scan, &deferred));
     }
@@ -720,7 +724,7 @@ mod tests {
     fn merge_keeps_completed_matches_and_accumulates_deferred_work() {
         let mut cache = ProcessCache::new();
         let pid = std::process::id();
-        let owner = cached_process(&mut cache, pid, false).unwrap();
+        let owner = cached_process(&mut cache, pid, ScanMode::ReadOnly).unwrap();
         let mut scan = HandleScan::default();
         let mut deferred = HashSet::from([(pid, 1)]);
         let batch = Batch {
@@ -881,8 +885,10 @@ mod tests {
         // A supplemental match arrived while the worker was being replaced.
         let mut cache = ProcessCache::new();
         let mut scan = HandleScan::default();
-        scan.processes
-            .insert(pid, cached_process(&mut cache, pid, false).unwrap());
+        scan.processes.insert(
+            pid,
+            cached_process(&mut cache, pid, ScanMode::ReadOnly).unwrap(),
+        );
         let mut batches = batcher(vec![(pid, 2)]);
         batches.reclaimed = batch.pending;
         let pending = batches
@@ -925,12 +931,13 @@ mod tests {
 
     #[test]
     fn exhausted_budget_is_not_reset_by_confirmation() {
-        let target = Target::open(std::env::current_exe().unwrap()).unwrap();
+        let mut target = Target::open(std::env::current_exe().unwrap()).unwrap();
+        target.prepare_for_termination().unwrap();
         let mut budget = Budget::default();
         for _ in 0..SCAN_LIMIT {
             budget.charge();
         }
-        let scan = enum_handles(true, &target, &mut budget);
+        let scan = enum_handles(&target, &mut budget);
         assert!(scan.interrupted && scan.processes.is_empty());
         assert_eq!(scan.timeouts, 0);
     }
@@ -1059,13 +1066,13 @@ mod tests {
         std::fs::write(&path, b"test").unwrap();
         let result = (|| {
             let target = Target::open(&path)?;
-            let first = enum_handles(false, &target, &mut Budget::default());
+            let first = enum_handles(&target, &mut Budget::default());
             if let Some(error) = first.error {
                 return Err(error);
             }
             assert!(!first.processes.contains_key(&std::process::id()));
             let held = std::fs::File::open(&path)?;
-            let second = enum_handles(false, &target, &mut Budget::default());
+            let second = enum_handles(&target, &mut Budget::default());
             if let Some(error) = second.error {
                 return Err(error);
             }
@@ -1081,11 +1088,11 @@ mod tests {
     #[test]
     fn process_cache_reuses_identity_and_caches_open_failures() {
         let mut cache = HashMap::new();
-        let first = cached_process(&mut cache, std::process::id(), false).unwrap();
+        let first = cached_process(&mut cache, std::process::id(), ScanMode::ReadOnly).unwrap();
         for _ in 0..100 {
-            let again = cached_process(&mut cache, std::process::id(), false).unwrap();
+            let again = cached_process(&mut cache, std::process::id(), ScanMode::ReadOnly).unwrap();
             assert!(Rc::ptr_eq(&first, &again));
-            assert!(cached_process(&mut cache, u32::MAX, false).is_none());
+            assert!(cached_process(&mut cache, u32::MAX, ScanMode::ReadOnly).is_none());
         }
         assert_eq!(cache.len(), 2);
     }
@@ -1126,7 +1133,7 @@ mod tests {
         let executable = std::env::current_exe().unwrap();
         let held = std::fs::File::open(&executable).unwrap();
         let target = Target::open(&executable).unwrap();
-        let scan = enum_handles(false, &target, &mut Budget::default());
+        let scan = enum_handles(&target, &mut Budget::default());
         assert!(scan.error.is_none());
         assert!(scan.processes.contains_key(&std::process::id()));
         drop(held);

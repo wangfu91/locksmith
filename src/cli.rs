@@ -240,9 +240,9 @@ fn find_locker(
     let mut target = path_ext::Target::open(reference_path)?;
 
     if cli.kill {
-        target.prepare_kill()?;
+        target.prepare_for_termination()?;
     }
-    let discovery = crate::discover(&target, cli.kill, budget);
+    let discovery = crate::discover(&target, budget);
     let partial = discovery.incomplete();
     let crate::Discovery {
         matches,
@@ -359,7 +359,7 @@ mod tests {
             process_ext::Process::open(
                 std::process::id(),
                 windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
-                false,
+                path_ext::ScanMode::ReadOnly,
             )
             .unwrap(),
         );
@@ -442,7 +442,7 @@ fn individual_timeouts_only_warn_for_empty_completed_scans() {
     let process = process_ext::Process::open(
         pid,
         windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
-        false,
+        path_ext::ScanMode::ReadOnly,
     )
     .unwrap();
     scan.processes = describe_matches(HashMap::from([(pid, Rc::new(process))]), |p| p.image_path());

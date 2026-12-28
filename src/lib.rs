@@ -143,7 +143,7 @@ pub fn scan(path: impl AsRef<Path>) -> Result<ScanReport, ScanError> {
         source: io_error(error),
     })?;
     let mut budget = handle_ext::Budget::default();
-    discover(&target, false, &mut budget).into_report()
+    discover(&target, &mut budget).into_report()
 }
 
 struct Discovery {
@@ -156,13 +156,14 @@ struct Discovery {
     module_error: Option<anyhow::Error>,
 }
 
-fn discover(target: &path_ext::Target, kill: bool, budget: &mut handle_ext::Budget) -> Discovery {
-    let handles = handle_ext::enum_handles(kill, target, budget);
+/// Combines handle and module matches under the target's scan policy.
+fn discover(target: &path_ext::Target, budget: &mut handle_ext::Budget) -> Discovery {
+    let handles = handle_ext::enum_handles(target, budget);
     let mut known: HashSet<_> = handles.processes.keys().copied().collect();
-    if kill {
+    if !target.scan_mode().includes_host() {
         known.insert(std::process::id());
     }
-    let modules = process_ext::scan_process_modules(target, &known, kill);
+    let modules = process_ext::scan_process_modules(target, &known);
     Discovery::merge(handles, modules)
 }
 
@@ -272,7 +273,12 @@ mod tests {
     fn either_stage_can_supply_a_partial_result() {
         let pid = std::process::id();
         let owner = Rc::new(
-            process_ext::Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION, false).unwrap(),
+            process_ext::Process::open(
+                pid,
+                PROCESS_QUERY_LIMITED_INFORMATION,
+                path_ext::ScanMode::ReadOnly,
+            )
+            .unwrap(),
         );
         let mut handles = HandleScan::default();
         handles.processes.insert(pid, Rc::clone(&owner));

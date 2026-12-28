@@ -265,7 +265,7 @@ mod tests {
         let b = root.join("b");
         std::fs::write(&a, []).unwrap();
         let mut original = Target::open(&a).unwrap();
-        let can_kill = original.prepare_kill().is_ok();
+        let can_kill = original.prepare_for_termination().is_ok();
         let id = identity(original.handle(), Instant::now() + Duration::from_secs(3)).unwrap();
         assert_eq!(can_kill, matches!(id, Identity::Full(_)));
         let check = || {

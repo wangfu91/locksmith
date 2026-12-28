@@ -18,12 +18,43 @@ use windows::{
 use crate::handle_ext::handle_to_nt_path;
 
 pub type FileId = (u64, [u8; 16]);
+
+/// Scan policy and the target identity required for termination checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScanMode {
+    /// Reports matches without requesting termination rights.
+    ReadOnly,
+    /// Checks candidates against a target with a verified file ID.
+    #[cfg_attr(
+        not(any(feature = "cli", test)),
+        expect(dead_code, reason = "Only the CLI prepares termination targets")
+    )]
+    ForTermination { file_id: FileId },
+}
+
+impl ScanMode {
+    /// Whether the scanner may report its own process.
+    pub(crate) fn includes_host(self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
+
+    /// Whether a stalled scan may add display-only PID matches.
+    pub(crate) fn allows_supplemental_lookup(self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
+
+    /// Whether to try opening processes with termination rights.
+    pub(crate) fn requests_termination_access(self) -> bool {
+        matches!(self, Self::ForTermination { .. })
+    }
+}
+
 /// Matching rules copied to the worker so it can finish independently of the
 /// original target handle.
 #[derive(Clone)]
 pub struct Matcher {
     reference: Vec<u16>,
-    kill_id: Option<FileId>,
+    mode: ScanMode,
     is_directory: bool,
 }
 /// Keeps the original file or directory open across scans. Reopening the same
@@ -112,7 +143,7 @@ impl Target {
             nt_path,
             matcher: Matcher {
                 reference,
-                kill_id: None,
+                mode: ScanMode::ReadOnly,
                 is_directory: information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
             },
             single_link: information.nNumberOfLinks == 1,
@@ -120,18 +151,25 @@ impl Target {
         })
     }
 
+    /// Matches a file or directory subtree, requiring exact case for termination.
     pub fn matches(&self, subject: impl AsRef<OsStr>) -> bool {
         if subject.as_ref() == self.nt_path.as_os_str() {
             return true;
         }
         self.matcher.matches(subject)
     }
+
+    /// Returns the same mode used by the worker's matching rules.
+    pub fn scan_mode(&self) -> ScanMode {
+        self.matcher.mode
+    }
+
+    /// Enables termination checks only after acquiring the target's file ID.
     #[cfg(any(feature = "cli", test))]
-    pub fn prepare_kill(&mut self) -> anyhow::Result<()> {
-        self.matcher.kill_id = Some(
-            file_id(self.handle())
-                .context("Cannot safely terminate processes without a target file ID")?,
-        );
+    pub fn prepare_for_termination(&mut self) -> anyhow::Result<()> {
+        let file_id = file_id(self.handle())
+            .context("Cannot safely terminate processes without a target file ID")?;
+        self.matcher.mode = ScanMode::ForTermination { file_id };
         Ok(())
     }
 
@@ -140,16 +178,17 @@ impl Target {
     #[cfg(any(feature = "cli", test))]
     pub fn verify_path(&self) -> anyhow::Result<Self> {
         let mut fresh = Self::open(&self.requested_path)?;
-        fresh.prepare_kill()?;
+        fresh.prepare_for_termination()?;
         self.verify_identity(&fresh)?;
         Ok(fresh)
     }
 
+    /// Requires two prepared targets with the same file ID and exact NT path.
     #[cfg(any(feature = "cli", test))]
     pub fn verify_identity(&self, fresh: &Self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.matcher.kill_id.is_some()
-                && self.matcher.kill_id == fresh.matcher.kill_id
+            matches!(self.scan_mode(), ScanMode::ForTermination { .. })
+                && self.scan_mode() == fresh.scan_mode()
                 && self.nt_path == fresh.nt_path,
             "Target identity changed or could not be verified"
         );
@@ -180,19 +219,25 @@ pub fn file_id(handle: windows::Win32::Foundation::HANDLE) -> anyhow::Result<Fil
 }
 
 impl Matcher {
+    /// Requires a matching file ID for a termination target, except for directory scans.
     pub fn accepts_handle(
         &self,
         handle: windows::Win32::Foundation::HANDLE,
     ) -> anyhow::Result<bool> {
-        match self.kill_id {
-            Some(expected) if !self.is_directory => Ok(file_id(handle)? == expected),
+        match self.mode {
+            ScanMode::ForTermination { file_id: expected } if !self.is_directory => {
+                Ok(file_id(handle)? == expected)
+            }
             _ => Ok(true),
         }
     }
+    /// Matches a file or directory subtree, requiring exact case for termination.
     pub fn matches(&self, subject: impl AsRef<OsStr>) -> bool {
         let units: Vec<_> = subject.as_ref().encode_wide().collect();
         // Destructive scans cannot assume a case-insensitive namespace.
-        if self.kill_id.is_some() && !units.starts_with(&self.reference) {
+        if matches!(self.mode, ScanMode::ForTermination { .. })
+            && !units.starts_with(&self.reference)
+        {
             return false;
         }
         (self.is_directory || self.reference.len() == units.len())
@@ -419,10 +464,54 @@ mod kill_tests {
     use super::*;
 
     #[test]
+    fn preparing_a_target_changes_host_lookup_and_access_policy_together() {
+        let mut target = Target::open(std::env::current_exe().unwrap()).unwrap();
+        let mode = target.scan_mode();
+        assert_eq!(mode, ScanMode::ReadOnly);
+        assert!(mode.includes_host());
+        assert!(mode.allows_supplemental_lookup());
+        assert!(!mode.requests_termination_access());
+
+        target.prepare_for_termination().unwrap();
+        let mode = target.scan_mode();
+        assert_eq!(
+            mode,
+            ScanMode::ForTermination {
+                file_id: file_id(target.handle()).unwrap()
+            }
+        );
+        assert!(!mode.includes_host());
+        assert!(!mode.allows_supplemental_lookup());
+        assert!(mode.requests_termination_access());
+    }
+
+    #[test]
+    fn verification_requires_two_prepared_targets_and_matching_paths_and_ids() {
+        let path = std::env::current_exe().unwrap();
+        let mut original = Target::open(&path).unwrap();
+        let mut fresh = Target::open(&path).unwrap();
+        assert!(original.verify_identity(&fresh).is_err());
+        original.prepare_for_termination().unwrap();
+        assert!(original.verify_identity(&fresh).is_err());
+        assert!(fresh.verify_identity(&original).is_err());
+        fresh.prepare_for_termination().unwrap();
+        original.verify_identity(&fresh).unwrap();
+
+        // Vary one piece of evidence at a time.
+        fresh.nt_path = original.nt_path.with_file_name("different.exe");
+        assert!(original.verify_identity(&fresh).is_err());
+        fresh.nt_path = original.nt_path.clone();
+        let mut other_id = file_id(original.handle()).unwrap();
+        other_id.1[0] ^= 1;
+        fresh.matcher.mode = ScanMode::ForTermination { file_id: other_id };
+        assert!(original.verify_identity(&fresh).is_err());
+    }
+
+    #[test]
     fn destructive_match_requires_exact_case_and_file_identity() {
         let mut target = Target::open(std::env::current_exe().unwrap()).unwrap();
         let other = Target::open(std::env::temp_dir()).unwrap();
-        target.prepare_kill().unwrap();
+        target.prepare_for_termination().unwrap();
         assert!(target.matcher.accepts_handle(target.handle()).unwrap());
         assert!(!target.matcher.accepts_handle(other.handle()).unwrap());
         assert!(
@@ -436,7 +525,9 @@ mod kill_tests {
         assert!(!matcher.matches("report.txt"));
         assert!(matcher.matches("Report.txt"));
         matcher.is_directory = true;
+        assert!(matcher.accepts_handle(other.handle()).unwrap());
         assert!(!matcher.matches(r"report.txt\child"));
         assert!(matcher.matches(r"Report.txt\child"));
+        assert!(!matcher.matches(r"Report.txt-old\child"));
     }
 }

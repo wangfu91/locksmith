@@ -26,7 +26,10 @@ use windows::{
     core::{Error, Owned, PWSTR},
 };
 
-use crate::{path_ext::Target, string_ext};
+use crate::{
+    path_ext::{ScanMode, Target},
+    string_ext,
+};
 #[cfg(test)]
 use windows::Win32::System::ProcessStatus::GetModuleFileNameExW;
 
@@ -53,26 +56,40 @@ impl Process {
             can_terminate: false,
         }
     }
+
+    /// Falls back to the base scan rights if Windows denies termination access.
     pub fn open(
         pid: u32,
         rights: PROCESS_ACCESS_RIGHTS,
-        kill: bool,
+        mode: ScanMode,
     ) -> windows::core::Result<Self> {
-        let opened = if kill {
-            unsafe { OpenProcess(rights | PROCESS_TERMINATE, false, pid) }.ok()
+        Self::open_with(pid, rights, mode, |access| {
+            // SAFETY: a successful call returns a new handle transferred to its sole owner.
+            unsafe { OpenProcess(access, false, pid).map(|raw| Owned::new(raw)) }
+        })
+    }
+
+    /// Records termination access only if the request including that right succeeds.
+    fn open_with(
+        pid: u32,
+        rights: PROCESS_ACCESS_RIGHTS,
+        mode: ScanMode,
+        mut open: impl FnMut(PROCESS_ACCESS_RIGHTS) -> windows::core::Result<Owned<HANDLE>>,
+    ) -> windows::core::Result<Self> {
+        let opened = if mode.requests_termination_access() {
+            open(rights | PROCESS_TERMINATE).ok()
         } else {
             None
         };
         #[cfg(any(feature = "cli", test))]
         let can_terminate = opened.is_some();
-        let raw = match opened {
+        let handle = match opened {
             Some(handle) => handle,
-            None => unsafe { OpenProcess(rights, false, pid) }?,
+            None => open(rights)?,
         };
-        // SAFETY: only a freshly returned handle is transferred into its sole owner.
         Ok(Self {
             pid,
-            handle: unsafe { Owned::new(raw) },
+            handle,
             #[cfg(any(feature = "cli", test))]
             can_terminate,
         })
@@ -133,10 +150,10 @@ impl Process {
         Ok(())
     }
 }
+/// Checks unmatched processes for loaded modules using the target's scan mode.
 pub fn scan_process_modules(
     target: &Target,
     already_matched: &HashSet<u32>,
-    kill: bool,
 ) -> anyhow::Result<Vec<Rc<Process>>> {
     let mut processes = Vec::new();
     for entry in process_snapshot()? {
@@ -144,7 +161,11 @@ pub fn scan_process_modules(
         if pid == 0 || already_matched.contains(&pid) {
             continue;
         }
-        let process = match Process::open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, kill) {
+        let process = match Process::open(
+            pid,
+            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+            target.scan_mode(),
+        ) {
             Ok(process) => Rc::new(process),
             Err(_) => continue,
         };
@@ -343,7 +364,7 @@ mod tests {
         let process = Process::open(
             std::process::id(),
             PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
-            false,
+            ScanMode::ReadOnly,
         )
         .unwrap();
         let mapped = mapped_module_path(&process.handle, *module).unwrap();
@@ -400,8 +421,14 @@ mod tests {
                 .spawn()
                 .unwrap(),
         );
-        let mut process =
-            Process::open(child.0.id(), PROCESS_QUERY_LIMITED_INFORMATION, true).unwrap();
+        let mut target = Target::open(std::env::current_exe().unwrap()).unwrap();
+        target.prepare_for_termination().unwrap();
+        let mut process = Process::open(
+            child.0.id(),
+            PROCESS_QUERY_LIMITED_INFORMATION,
+            target.scan_mode(),
+        )
+        .unwrap();
         assert_eq!(
             process
                 .image_path()
@@ -539,7 +566,7 @@ mod tests {
     #[test]
     fn live_module_scan_finds_this_executable() {
         let target = Target::open(std::env::current_exe().unwrap()).unwrap();
-        let scan = scan_process_modules(&target, &HashSet::new(), false).unwrap();
+        let scan = scan_process_modules(&target, &HashSet::new()).unwrap();
         assert!(scan.iter().any(|process| process.pid == std::process::id()));
     }
 }
@@ -550,14 +577,44 @@ mod identity_tests {
     use windows::Win32::System::Threading::{
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
+
+    #[test]
+    fn read_only_skips_termination_access_and_denial_falls_back_to_query_rights() {
+        let pid = std::process::id();
+        let rights = PROCESS_QUERY_LIMITED_INFORMATION;
+        let mut target = Target::open(std::env::current_exe().unwrap()).unwrap();
+        let read_only = target.scan_mode();
+        target.prepare_for_termination().unwrap();
+        for (mode, expected) in [
+            (read_only, vec![rights]),
+            (target.scan_mode(), vec![rights | PROCESS_TERMINATE, rights]),
+        ] {
+            let mut attempts = Vec::new();
+            let process = Process::open_with(pid, rights, mode, |access| {
+                attempts.push(access);
+                if access != rights {
+                    return Err(Error::from_hresult(
+                        windows::Win32::Foundation::E_ACCESSDENIED,
+                    ));
+                }
+                // SAFETY: only query rights are requested and the fresh handle has one owner.
+                unsafe { OpenProcess(access, false, pid).map(|raw| Owned::new(raw)) }
+            })
+            .unwrap();
+            assert_eq!(attempts, expected);
+            assert!(!process.can_terminate);
+            assert!(process.image_path().is_ok());
+        }
+    }
     #[test]
     fn read_only_identity_cannot_terminate_and_needs_synchronize() {
         let pid = std::process::id();
-        let limited = Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION, false).unwrap();
+        let limited =
+            Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION, ScanMode::ReadOnly).unwrap();
         let retained = Process::open(
             pid,
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            false,
+            ScanMode::ReadOnly,
         )
         .unwrap();
         assert!(limited.same_identity(&retained));
@@ -569,6 +626,8 @@ mod identity_tests {
         };
         assert!(!Process::is_running(&duplicate(&limited)));
         assert!(Process::is_running(&duplicate(&retained)));
+        let supplemental = Process::from_read_only(pid, duplicate(&retained));
+        assert!(!supplemental.can_terminate);
         assert!(!limited.can_terminate);
 
         assert!(!retained.can_terminate);
