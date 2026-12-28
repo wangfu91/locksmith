@@ -77,7 +77,8 @@ cargo run --no-default-features --example scan -- "C:\work\report.txt"
 
 `has_warnings()` covers incomplete scans and individual timeouts. A timeout
 can occur even when enumeration finishes. If `host_handles_skipped` is set,
-a PID lookup was active or worker handles changed during a snapshot.
+a PID lookup was active or the scanner could not get a stable snapshot
+after one retry.
 The process name borrows the file name from `image_path`, including the
 extension. Both are optional. Windows can reuse PIDs after a process exits.
 
