@@ -40,6 +40,8 @@ pub struct Process {
 }
 
 impl Process {
+    /// Keep the handle opened during PID lookup for display. These matches never
+    /// grant permission to terminate a process.
     pub fn from_read_only(pid: u32, handle: std::os::windows::io::OwnedHandle) -> Self {
         use std::os::windows::io::IntoRawHandle;
         // SAFETY: transfer sole ownership back to the Windows wrapper.
@@ -72,6 +74,8 @@ impl Process {
         })
     }
 
+    /// Compare the retained process objects across scans. Windows may reuse a PID
+    /// while the user is deciding whether to proceed.
     pub fn same_identity(&self, other: &Self) -> bool {
         // SAFETY: both owning process handles remain live through the comparison.
         unsafe {

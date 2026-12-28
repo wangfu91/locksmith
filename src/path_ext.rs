@@ -17,16 +17,22 @@ use windows::{
 use crate::handle_ext::handle_to_nt_path;
 
 pub type FileId = (u64, [u8; 16]);
+/// Matching rules copied to the worker so it can finish independently of the
+/// original target handle.
 #[derive(Clone)]
 pub struct Matcher {
     reference: Vec<u16>,
     kill_id: Option<FileId>,
     is_directory: bool,
 }
+/// Keeps the original file or directory open across scans. Reopening the same
+/// path after confirmation may yield a different object.
 pub struct Target {
     pub(crate) requested_path: PathBuf,
     pub nt_path: PathBuf,
     pub matcher: Matcher,
+    /// PID lookup cannot tell which hard link a process opened. Only use it
+    /// when the target has a single name.
     pub single_link: bool,
 
     handle: Owned<windows::Win32::Foundation::HANDLE>,
@@ -110,6 +116,8 @@ impl Target {
         Ok(())
     }
 
+    /// Reopen the requested path and compare its NT path and file ID with the
+    /// original. Keep the returned target alive through the termination request.
     pub fn verify_path(&self) -> anyhow::Result<Self> {
         let mut fresh = Self::open(&self.requested_path)?;
         fresh.prepare_kill()?;
@@ -175,23 +183,6 @@ pub fn win32_path_to_nt_path(path: impl AsRef<Path>) -> anyhow::Result<PathBuf> 
     Ok(Target::open(path)?.nt_path)
 }
 
-/// Checks if the `reference_path` is the same as or an ancestor of the `subject_path`.
-///
-/// This function is useful for determining if a file or directory (`subject_path`)
-/// is located within or is the same as a given directory (`reference_path`).
-///
-/// It handles cases where `subject_path` is exactly `reference_path`, or where
-/// `subject_path` is a deeper path under `reference_path`.
-///
-/// # Arguments
-///
-/// * `reference_path`: The path that is being checked against (e.g., a directory).
-/// * `subject_path`: The path that is being checked (e.g., a file or subdirectory).
-///
-/// # Returns
-///
-/// `true` if `reference_path` is the same as or an ancestor of `subject_path`,
-/// `false` otherwise. On Windows, the comparison is case-insensitive.
 #[cfg(test)]
 fn is_same_or_ancestor_of(
     reference_path: impl AsRef<OsStr>,
@@ -202,6 +193,8 @@ fn is_same_or_ancestor_of(
     matches_wide(&reference, &subject)
 }
 
+/// Compare UTF-16 paths case-insensitively at component boundaries. For example,
+/// a directory named `logs` includes `logs\today` but excludes `logs-old`.
 fn matches_wide(reference: &[u16], subject: &[u16]) -> bool {
     if reference.is_empty() {
         return subject.is_empty();

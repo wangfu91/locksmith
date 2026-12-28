@@ -34,12 +34,16 @@ use crate::{
     process_ext::Process,
 };
 
+/// Matches and coverage of one handle scan. A timed-out query can leave a gap
+/// even when the scan reaches the end of the handle table.
 #[derive(Default)]
 pub struct HandleScan {
     pub processes: HashMap<u32, Rc<Process>>,
+    /// Counts stalled handle queries only. The optional PID lookup is tracked separately.
     pub timeouts: usize,
     pub lookup_timeout: bool,
     pub interrupted: bool,
+    /// A matching handle could not be verified for termination.
     pub unverified: bool,
 }
 
@@ -63,6 +67,8 @@ impl HandleScan {
     }
 }
 
+/// Shared by the initial scan and any confirmation scan. Each stalled worker
+/// can outlive its caller, so rescanning must not reset the limit.
 #[derive(Default)]
 pub struct Budget {
     used: usize,
@@ -76,12 +82,16 @@ impl Budget {
     }
 }
 
+/// After the first stall, the initial pass defers handles that may have pending I/O.
+/// The second pass revisits those slots in a fresh snapshot without probing again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pass {
     Initial,
     Deferred,
 }
 
+/// Find processes with handles matching the target. A read-only scan may also
+/// use the target itself to recover matches missed by a stalled query.
 pub fn enum_handles(
     kill: bool,
     target: &Target,
@@ -186,12 +196,17 @@ pub fn enum_handles(
     Ok(scan)
 }
 
+/// Maximum handles per dispatch. Batching reduces channel traffic.
 const BATCH_SIZE: usize = 64;
+/// Maximum stalls per invocation, including a timed-out PID lookup.
 const SCAN_LIMIT: usize = 16;
+/// Wait allowance for one in-flight handle or one complete PID lookup.
 const TIMEOUT: Duration = Duration::from_millis(200);
 type Slot = (u32, usize);
 type Pending = VecDeque<(Slot, OwnedHandle)>;
 
+/// Progress shared with the worker. On timeout the scanner recovers completed
+/// results and pending handles while the worker keeps the in-flight handle.
 #[derive(Default)]
 struct Batch {
     pending: Pending,
@@ -203,6 +218,8 @@ struct Batch {
     unverified: bool,
 }
 
+/// Runs potentially blocking queries off the scanning thread. Retiring a worker
+/// stops the scanner from waiting but cannot cancel a native call in progress.
 struct Worker {
     jobs: mpsc::Sender<Arc<Mutex<Batch>>>,
     done: mpsc::Receiver<()>,

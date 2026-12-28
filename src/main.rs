@@ -81,6 +81,8 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
     confirm_and_terminate(cli, &scan, &mut budget)
 }
 
+/// Recheck the target and its users after confirmation. Only processes from
+/// the original list that still match on the second scan may be terminated.
 fn confirm_and_terminate(
     cli: &Cli,
     scan: &ScanResult,
@@ -188,6 +190,8 @@ fn terminate_all(
     }
     report
 }
+/// Combined handle and module matches. A partial scan can still provide useful
+/// results for display, but cannot confirm a termination request.
 struct ScanResult {
     target: path_ext::Target,
     timed_out: bool,

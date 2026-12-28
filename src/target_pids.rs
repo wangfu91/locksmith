@@ -30,9 +30,12 @@ use windows::{
     core::Owned,
 };
 
+/// Supplemental read-only matches. An empty result can mean the file system
+/// does not support the query.
 #[derive(Default)]
 pub struct Lookup {
     pub processes: Vec<Process>,
+    /// Only a missed deadline consumes the caller's timeout budget.
     pub stalled: bool,
 }
 
@@ -85,6 +88,8 @@ fn query(handle: HANDLE, deadline: Instant) -> Option<HashSet<u32>> {
 
 // Only a read-only consistency check. FAT directory slots can be reused,
 // so never accept the index alone or use it to authorize termination.
+/// Evidence used to recheck a read-only lookup. On FAT32 and exFAT the volume
+/// and file index are checked alongside the path and never authorize termination.
 #[derive(PartialEq)]
 enum Identity {
     Full(crate::path_ext::FileId),
@@ -199,6 +204,9 @@ fn open_candidates(first: HashSet<u32>, deadline: Instant) -> Option<Vec<(u32, O
     Some(candidates)
 }
 
+/// Query the original handle and a fresh open of the requested path under one
+/// deadline. Keep only live processes seen in both replies after verifying
+/// that the path still identifies the target.
 pub fn lookup(target: &Target, timeout: Duration) -> Lookup {
     // SAFETY: the target owns the source through duplication. Only the
     // independent duplicate crosses the worker boundary.
