@@ -2,7 +2,7 @@ use std::{collections::HashMap, ffi::c_void, path::PathBuf, rc::Rc};
 
 use anyhow::anyhow;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle},
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
@@ -51,6 +51,25 @@ pub struct HandleScan {
 }
 
 impl HandleScan {
+    /// Records completed work even if the worker stalled or disconnected.
+    fn merge_batch(
+        &mut self,
+        batch: &mut Batch,
+        deferred: &mut HashSet<Slot>,
+        cache: &ProcessCache,
+    ) {
+        self.unverified |= batch.unverified;
+        deferred.extend(batch.deferred.drain(..));
+        for pid in batch.results.drain(..) {
+            let process = cache
+                .get(&pid)
+                .and_then(Option::as_ref)
+                .expect("every dispatched duplicate has a retained source process");
+            self.processes.insert(pid, Rc::clone(process));
+        }
+    }
+
+    /// Distinguishes initial startup errors from interruptions after a stall or a full pool.
     fn start_failed(mut self, error: std::io::Error) -> Self {
         // Only a stall can require a replacement worker. Preserve prior results.
         if self.timeouts == 0 && error.kind() != std::io::ErrorKind::WouldBlock {
@@ -61,6 +80,7 @@ impl HandleScan {
         self
     }
 
+    /// Charges the shared budget and tries one supplemental lookup on the first eligible stall.
     fn record_stall(&mut self, target: &Target, kill: bool, budget: &mut Budget) {
         self.timeouts += 1;
         budget.charge();
@@ -103,12 +123,13 @@ enum Pass {
     Deferred,
 }
 
+/// Candidate slots and whether the snapshot identified the file object type.
 struct FileSnapshot {
     slots: Vec<Slot>,
     known_type: bool,
 }
 
-// Keep only candidate slots so a retry never holds two full system tables.
+/// Keeps only candidate slots so a retry never holds two full system tables.
 fn file_snapshot(target_value: usize) -> anyhow::Result<FileSnapshot> {
     const SYSTEM_EXTENDED_HANDLE_INFORMATION: SYSTEM_INFORMATION_CLASS =
         SYSTEM_INFORMATION_CLASS(64);
@@ -131,8 +152,8 @@ fn file_snapshot(target_value: usize) -> anyhow::Result<FileSnapshot> {
     })
 }
 
-// If a worker releases a duplicate during the snapshot, its number may
-// already belong to the application. Retry once, preserving non-host slots.
+/// Retries once if worker handles change during the snapshot, since the host
+/// may reuse their values. Preserves non-host slots if the retry fails.
 fn handle_snapshot<T>(
     scan: &mut HandleScan,
     check_host: bool,
@@ -168,12 +189,12 @@ pub fn enum_handles(kill: bool, target: &Target, budget: &mut Budget) -> HandleS
     }
     let own_pid = std::process::id();
     let target_value = target.handle().0 as usize;
-    let mut cache = HashMap::new();
+    let mut cache = ProcessCache::new();
     let mut worker = None;
     let mut scan = HandleScan::default();
     // These keys only filter a fresh snapshot. Duplicate from the retained
     // process and check the current object, even when a slot was reused.
-    let mut deferred = std::collections::HashSet::new();
+    let mut deferred = HashSet::new();
     for pass in [Pass::Initial, Pass::Deferred] {
         if pass == Pass::Deferred
             && deferred
@@ -201,63 +222,37 @@ pub fn enum_handles(kill: bool, target: &Target, budget: &mut Budget) -> HandleS
                 break;
             }
         };
-        let mut entries = snapshot.slots.into_iter();
-        loop {
-            let mut pending: Pending = entries
-                .by_ref()
-                .filter_map(|slot @ (pid, value)| {
-                    if pid == own_pid
-                        && (value == target_value
-                            || excluded
-                                .as_ref()
-                                .is_none_or(|handles| handles.contains(&value)))
-                    {
-                        return None;
-                    }
-                    if scan.processes.contains_key(&pid)
-                        || (pass == Pass::Deferred && !deferred.contains(&slot))
-                    {
-                        return None;
-                    }
-                    let process = cached_process(&mut cache, pid, kill)?;
-                    Some((slot, duplicate_handle(value, &process).ok()?))
-                })
-                .take(BATCH_SIZE)
-                .collect();
-            if pending.is_empty() {
-                break;
-            }
-            while !pending.is_empty() {
-                let active = match &worker {
-                    Some(active) => active,
-                    None => match Worker::start(snapshot.known_type, target.matcher.clone()) {
-                        Ok(active) => worker.insert(active),
-                        Err(error) => return scan.start_failed(error),
-                    },
+        let mut batcher = HandleBatcher {
+            entries: snapshot.slots.into_iter(),
+            pass,
+            own_pid,
+            target_value,
+            excluded,
+            kill,
+            reclaimed: Pending::new(),
+        };
+        while let Some(pending) = batcher.next_batch(&scan, &deferred, &mut cache) {
+            let active =
+                match Worker::get_or_start(&mut worker, snapshot.known_type, &target.matcher) {
+                    Ok(active) => active,
+                    Err(error) => return scan.start_failed(error),
                 };
-                let probe = pass == Pass::Initial && scan.timeouts > 0;
-                let batch = active.run(pending, probe);
-                scan.unverified |= batch.unverified;
-                deferred.extend(batch.deferred);
-                for pid in batch.results {
-                    scan.processes
-                        .insert(pid, cache[&pid].as_ref().unwrap().clone());
-                }
-                if batch.failed {
+            let probe = pass == Pass::Initial && scan.timeouts > 0;
+            let mut batch = active.run(pending, probe);
+            scan.merge_batch(&mut batch, &mut deferred, &cache);
+            if batch.failed {
+                scan.interrupted = true;
+                return scan;
+            }
+            if batch.current.is_some() {
+                worker = None;
+                scan.record_stall(target, kill, budget);
+                if budget.exhausted() {
                     scan.interrupted = true;
                     return scan;
                 }
-                if batch.current.is_some() {
-                    worker = None;
-                    scan.record_stall(target, kill, budget);
-                    if budget.exhausted() {
-                        scan.interrupted = true;
-                        return scan;
-                    }
-                }
-                pending = batch.pending;
-                pending.retain(|((id, _), _)| !scan.processes.contains_key(id));
             }
+            batcher.reclaimed = batch.pending;
         }
     }
     scan
@@ -269,8 +264,74 @@ const BATCH_SIZE: usize = 64;
 pub(crate) const SCAN_LIMIT: usize = 16;
 /// Wait allowance for one in-flight handle or one complete PID lookup.
 const TIMEOUT: Duration = Duration::from_millis(200);
+/// A process ID and handle value from a snapshot, which may be reused.
 type Slot = (u32, usize);
+/// Duplicates waiting for a worker, in dispatch order.
 type Pending = VecDeque<(Slot, OwnedHandle)>;
+
+/// Retains the same source process across both passes. `None` caches a failed open.
+type ProcessCache = HashMap<u32, Option<Rc<Process>>>;
+
+/// Walks one snapshot, dispatching reclaimed duplicates before opening more handles.
+struct HandleBatcher {
+    entries: std::vec::IntoIter<Slot>,
+    pass: Pass,
+    own_pid: u32,
+    target_value: usize,
+    /// `None` excludes the entire host process for this pass.
+    excluded: Option<Vec<usize>>,
+    kill: bool,
+    reclaimed: Pending,
+}
+
+impl HandleBatcher {
+    /// Skips internal handles, matched processes and slots not requested on the second pass.
+    fn should_exclude(&self, slot: Slot, scan: &HandleScan, deferred: &HashSet<Slot>) -> bool {
+        let (pid, value) = slot;
+        if pid == self.own_pid
+            && (value == self.target_value
+                || self
+                    .excluded
+                    .as_ref()
+                    .is_none_or(|handles| handles.contains(&value)))
+        {
+            return true;
+        }
+        scan.processes.contains_key(&pid)
+            || (self.pass == Pass::Deferred && !deferred.contains(&slot))
+    }
+
+    /// Retries unstarted work after removing newly matched PIDs, including lookup hits.
+    /// A fresh batch counts only successful duplicates toward the size limit.
+    fn next_batch(
+        &mut self,
+        scan: &HandleScan,
+        deferred: &HashSet<Slot>,
+        cache: &mut ProcessCache,
+    ) -> Option<Pending> {
+        let mut pending = std::mem::take(&mut self.reclaimed);
+        pending.retain(|((pid, _), _)| !scan.processes.contains_key(pid));
+        if !pending.is_empty() {
+            return Some(pending);
+        }
+
+        while let Some(slot @ (pid, value)) = self.entries.next() {
+            if self.should_exclude(slot, scan, deferred) {
+                continue;
+            }
+            let Some(process) = cached_process(cache, pid, self.kill) else {
+                continue;
+            };
+            if let Ok(handle) = duplicate_handle(value, &process) {
+                pending.push_back((slot, handle));
+                if pending.len() == BATCH_SIZE {
+                    break;
+                }
+            }
+        }
+        (!pending.is_empty()).then_some(pending)
+    }
+}
 
 /// Progress shared with the worker. On timeout the scanner recovers completed
 /// results and pending handles while the worker keeps the in-flight handle.
@@ -293,6 +354,19 @@ struct Worker {
 }
 
 impl Worker {
+    /// Reuses the live worker across passes. Only a new worker captures the snapshot's type hint.
+    fn get_or_start<'a>(
+        worker: &'a mut Option<Self>,
+        known_type: bool,
+        matcher: &Matcher,
+    ) -> std::io::Result<&'a Self> {
+        match worker {
+            Some(active) => Ok(active),
+            None => Ok(worker.insert(Self::start(known_type, matcher.clone())?)),
+        }
+    }
+
+    /// Starts a worker that processes one batch at a time outside the scanner thread.
     fn start(known: bool, matcher: Matcher) -> std::io::Result<Self> {
         let (jobs, rx) = mpsc::channel::<Arc<Mutex<Batch>>>();
         let (tx, done) = mpsc::channel();
@@ -330,6 +404,7 @@ impl Worker {
         })?;
         Ok(Self { jobs, done })
     }
+    /// Waits per handle and reclaims unstarted work without taking the in-flight duplicate.
     fn run(&self, pending: Pending, probe: bool) -> Batch {
         let job = Arc::new(Mutex::new(Batch {
             pending,
@@ -369,11 +444,8 @@ impl Worker {
     }
 }
 
-fn cached_process(
-    cache: &mut HashMap<u32, Option<Rc<Process>>>,
-    pid: u32,
-    kill: bool,
-) -> Option<Rc<Process>> {
+/// Caches the open result for each PID after trying the preferred and fallback rights.
+fn cached_process(cache: &mut ProcessCache, pid: u32, kill: bool) -> Option<Rc<Process>> {
     cache
         .entry(pid)
         .or_insert_with(|| {
@@ -390,6 +462,7 @@ fn cached_process(
         .clone()
 }
 
+/// Duplicates the current object in the retained process slot without closing the source.
 fn duplicate_handle(value: usize, process: &Process) -> windows::core::Result<OwnedHandle> {
     let mut duplicate = HANDLE::default();
     // SAFETY: the retained source process and output pointer are live. A stale
@@ -535,6 +608,89 @@ struct SystemHandleTableEntryInfoEx {
 mod tests {
     use super::*;
 
+    /// Builds an initial pass over a controlled snapshot with no worker exclusions.
+    fn batcher(slots: Vec<Slot>) -> HandleBatcher {
+        HandleBatcher {
+            entries: slots.into_iter(),
+            pass: Pass::Initial,
+            own_pid: std::process::id(),
+            target_value: 0,
+            excluded: Some(vec![]),
+            kill: false,
+            reclaimed: Pending::new(),
+        }
+    }
+
+    #[test]
+    fn batch_limit_counts_only_successful_duplicates() {
+        use std::os::windows::io::AsRawHandle;
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let slot = (std::process::id(), file.as_raw_handle() as usize);
+        let mut slots = vec![(u32::MAX, 1), (slot.0, 0)];
+        slots.extend(std::iter::repeat_n(slot, BATCH_SIZE + 1));
+        let mut batches = batcher(slots);
+        let mut cache = ProcessCache::from([(u32::MAX, None)]);
+        let scan = HandleScan::default();
+        let deferred = HashSet::new();
+        for expected in [64, 1] {
+            let batch = batches.next_batch(&scan, &deferred, &mut cache).unwrap();
+            assert_eq!(batch.len(), expected);
+            assert!(batch.iter().all(|(key, handle)| {
+                *key == slot && handle.as_raw_handle() != file.as_raw_handle()
+            }));
+        }
+        assert!(batches.next_batch(&scan, &deferred, &mut cache).is_none());
+    }
+
+    #[test]
+    fn host_exclusions_and_deferred_slots_are_process_specific() {
+        let mut batches = batcher(vec![]);
+        let mut scan = HandleScan::default();
+        let host = batches.own_pid;
+        let other = host + 1;
+        let mut deferred = HashSet::new();
+        batches.excluded = Some(vec![7]);
+        assert!(batches.should_exclude((host, 0), &scan, &deferred));
+        assert!(batches.should_exclude((host, 7), &scan, &deferred));
+        assert!(!batches.should_exclude((host, 8), &scan, &deferred));
+        assert!(!batches.should_exclude((other, 7), &scan, &deferred));
+        batches.excluded = None;
+        assert!(batches.should_exclude((host, 8), &scan, &deferred));
+        assert!(!batches.should_exclude((other, 7), &scan, &deferred));
+
+        batches.pass = Pass::Deferred;
+        batches.excluded = Some(vec![]);
+        deferred.insert((host, 8));
+        assert!(batches.should_exclude((other, 8), &scan, &deferred));
+        assert!(batches.should_exclude((host, 9), &scan, &deferred));
+        assert!(!batches.should_exclude((host, 8), &scan, &deferred));
+        let owner = cached_process(&mut ProcessCache::new(), host, false).unwrap();
+        scan.processes.insert(host, owner);
+        assert!(batches.should_exclude((host, 8), &scan, &deferred));
+    }
+
+    #[test]
+    fn merge_keeps_completed_matches_and_accumulates_deferred_work() {
+        let mut cache = ProcessCache::new();
+        let pid = std::process::id();
+        let owner = cached_process(&mut cache, pid, false).unwrap();
+        let mut scan = HandleScan::default();
+        let mut deferred = HashSet::from([(pid, 1)]);
+        let mut batch = Batch {
+            results: vec![pid],
+            deferred: vec![(pid, 2)],
+            unverified: true,
+            current: Some((pid, Instant::now())),
+            ..Default::default()
+        };
+        scan.merge_batch(&mut batch, &mut deferred, &cache);
+        assert!(batch.current.is_some());
+        scan.merge_batch(&mut Batch::default(), &mut deferred, &cache);
+        assert!(scan.unverified);
+        assert!(Rc::ptr_eq(&scan.processes[&pid], &owner));
+        assert_eq!(deferred, HashSet::from([(pid, 1), (pid, 2)]));
+    }
+
     #[test]
     fn snapshot_retries_only_for_changed_host_exclusions() {
         let active = Some(vec![42]);
@@ -650,8 +806,14 @@ mod tests {
             retired.results.push(2);
             assert!(tx.send(()).is_err());
         });
+        let pid = std::process::id();
         let batch = worker.run(
-            VecDeque::from([((1, 0), open()), ((2, 0), open()), ((3, 0), open())]),
+            VecDeque::from([
+                ((1, 0), open()),
+                ((2, 0), open()),
+                ((pid, 1), open()),
+                ((3, 0), open()),
+            ]),
             false,
         );
         drop(worker);
@@ -660,9 +822,29 @@ mod tests {
         assert!(!batch.failed);
         assert_eq!(batch.current.unwrap().0, 2);
         assert_eq!(batch.results, vec![1]);
+        // A supplemental match arrived while the worker was being replaced.
+        let mut cache = ProcessCache::new();
+        let mut scan = HandleScan::default();
+        scan.processes
+            .insert(pid, cached_process(&mut cache, pid, false).unwrap());
+        let mut batches = batcher(vec![(pid, 2)]);
+        batches.reclaimed = batch.pending;
+        let pending = batches
+            .next_batch(&scan, &HashSet::new(), &mut cache)
+            .unwrap();
+        assert_eq!(batches.entries.len(), 1);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, (3, 0));
+        batches.reclaimed.push_back(((pid, 1), open()));
+        assert!(
+            batches
+                .next_batch(&scan, &HashSet::new(), &mut cache)
+                .is_none()
+        );
+        assert_eq!(batches.entries.len(), 0);
         let next = Worker::start(true, Target::open(&executable).unwrap().matcher)
             .unwrap()
-            .run(batch.pending, false);
+            .run(pending, false);
         assert_eq!(next.results, [3]);
     }
 
