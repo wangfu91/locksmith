@@ -2,7 +2,6 @@ use anyhow::Context;
 use clap::{CommandFactory, Parser};
 use colored::Colorize;
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -70,7 +69,7 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
     let start = Instant::now();
     let mut budget = handle_ext::Budget::default();
     let scan = find_locker(cli, &mut budget, "scan")?;
-    scan.print_results(start.elapsed());
+    scan.print_results(start);
     if !cli.kill || scan.processes.is_empty() {
         return Ok(scan_status(scan.partial));
     }
@@ -155,16 +154,20 @@ struct KillReport {
     failures: Vec<(u32, String)>,
 }
 
+/// Process handles retained by PID for display and identity checks across scans.
+type ProcessMatches = HashMap<u32, Rc<process_ext::Process>>;
+
+/// Rechecks each original process and the target before using the original handle.
 fn kill_processes(
-    processes: &HashMap<u32, ProcessResult>,
-    fresh: &HashMap<u32, ProcessResult>,
+    processes: &ProcessMatches,
+    fresh: &ProcessMatches,
     target: &path_ext::Target,
 ) -> KillReport {
     terminate_all(processes.keys().copied(), |pid| {
-        let original = &processes[&pid].process;
+        let original = &processes[&pid];
         let current = fresh.get(&pid).context("Target use no longer confirmed")?;
         anyhow::ensure!(
-            pid > 4 && pid != std::process::id() && original.same_identity(&current.process),
+            pid > 4 && pid != std::process::id() && original.same_identity(current),
             "Process identity could not be confirmed"
         );
         // Keep both the original object and the last path check alive.
@@ -192,7 +195,7 @@ struct ScanResult {
     target: path_ext::Target,
     timed_out: bool,
     unverified: bool,
-    processes: HashMap<u32, ProcessResult>,
+    processes: ProcessMatches,
     partial: bool,
 }
 
@@ -201,31 +204,49 @@ impl ScanResult {
         self.timed_out && self.processes.is_empty() && !self.partial
     }
 
-    fn print_results(&self, elapsed: std::time::Duration) {
+    /// Resolves each path once and stops the scan timer before sorting by PID.
+    fn display_rows(&self, start: Instant) -> (Vec<(u32, PathBuf)>, std::time::Duration) {
+        let mut rows: Vec<_> = self
+            .processes
+            .iter()
+            .map(|(&pid, process)| {
+                let path = process
+                    .image_path()
+                    .unwrap_or_else(|_| PathBuf::from("unknown"));
+                (pid, path)
+            })
+            .collect();
+        let elapsed = start.elapsed();
+        rows.sort_unstable_by_key(|(pid, _)| *pid);
+        (rows, elapsed)
+    }
+
+    /// Prints the initial scan without changing the handles retained for confirmation.
+    fn print_results(&self, start: Instant) {
         if self.processes.is_empty() {
             if !self.partial && !self.timed_out {
                 eprintln!("No locker found");
             }
             return;
         }
+        let (rows, elapsed) = self.display_rows(start);
         println!(
             "Found {} locker(s) in {:.2}s:\n",
-            self.processes.len(),
+            rows.len(),
             elapsed.as_secs_f64()
         );
-        let mut results: Vec<_> = self.processes.values().collect();
-        results.sort_by_key(|result| result.pid);
-        for result in results {
+        for (pid, path) in rows {
+            let name = path.file_name().unwrap_or_default();
             println!(
-                "pid: {}\nname: {}\npath: {}\n",
-                result.pid,
-                result.name.to_string_lossy(),
-                result.path.display()
+                "pid: {pid}\nname: {}\npath: {}\n",
+                name.to_string_lossy(),
+                path.display()
             );
         }
     }
 }
 
+/// Retains the target and matching processes without querying display metadata.
 fn find_locker(
     cli: &Cli,
     budget: &mut handle_ext::Budget,
@@ -284,7 +305,7 @@ fn find_locker(
         target,
         timed_out,
         unverified,
-        processes: describe_matches(matches, |process| process.image_path()),
+        processes: matches,
         partial,
     };
     if result.should_warn_timeout() {
@@ -293,35 +314,6 @@ fn find_locker(
         );
     }
     Ok(result)
-}
-
-fn describe_matches(
-    matches: HashMap<u32, Rc<process_ext::Process>>,
-    mut describe: impl FnMut(&process_ext::Process) -> anyhow::Result<PathBuf>,
-) -> HashMap<u32, ProcessResult> {
-    matches
-        .into_iter()
-        .map(|(pid, process)| {
-            let path = describe(&process).unwrap_or_else(|_| PathBuf::from("unknown"));
-            let name = path.file_name().unwrap_or_default().to_owned();
-            (
-                pid,
-                ProcessResult {
-                    pid,
-                    process,
-                    name,
-                    path,
-                },
-            )
-        })
-        .collect()
-}
-#[derive(Debug)]
-struct ProcessResult {
-    process: Rc<process_ext::Process>,
-    pid: u32,
-    name: OsString,
-    path: PathBuf,
 }
 
 #[cfg(test)]
@@ -354,27 +346,58 @@ mod tests {
     }
 
     #[test]
-    fn display_metadata_failure_preserves_confirmed_match() {
-        let process = Rc::new(
-            process_ext::Process::open(
-                std::process::id(),
-                windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
-                path_ext::ScanMode::ReadOnly,
-            )
-            .unwrap(),
-        );
-        let mut matches = HashMap::new();
-        matches.entry(process.pid).or_insert(Rc::clone(&process));
-        matches.entry(process.pid).or_insert(Rc::clone(&process));
-        let mut calls = 0;
-        let results = describe_matches(matches, |_| {
-            calls += 1;
-            anyhow::bail!("process exited");
-        });
-        assert_eq!(calls, 1);
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[&process.pid].path, PathBuf::from("unknown"));
-        assert!(Rc::ptr_eq(&process, &results[&process.pid].process));
+    fn display_sorts_by_pid_and_keeps_matches_without_query_rights() {
+        use windows::Win32::System::Threading::{
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        let path = std::env::current_exe().unwrap();
+        let pid = std::process::id();
+        let open = |rights| {
+            Rc::new(process_ext::Process::open(pid, rights, path_ext::ScanMode::ReadOnly).unwrap())
+        };
+        let limited = open(PROCESS_SYNCHRONIZE);
+        let readable = open(PROCESS_QUERY_LIMITED_INFORMATION);
+        let expected = readable.image_path().unwrap();
+        let scan = ScanResult {
+            target: path_ext::Target::open(&path).unwrap(),
+            processes: HashMap::from([(42, Rc::clone(&limited)), (7, readable)]),
+            timed_out: false,
+            unverified: false,
+            partial: false,
+        };
+        process_ext::IMAGE_PATH_CALLS.set(0);
+        let (rows, _) = scan.display_rows(Instant::now());
+        assert_eq!(process_ext::IMAGE_PATH_CALLS.get(), 2);
+        assert!(Rc::ptr_eq(&scan.processes[&42], &limited));
+        assert_eq!(rows, [(7, expected), (42, PathBuf::from("unknown"))]);
+    }
+
+    #[test]
+    fn confirmation_keeps_matching_processes_without_querying_image_paths() {
+        use std::process::{Command, Stdio};
+        let _guard = crate::workers::isolate_workers();
+        let path = std::env::current_exe().unwrap();
+        // The child inherits an open handle to this executable and waits for input.
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/q"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::open(&path).unwrap())
+            .spawn()
+            .unwrap();
+        let cli = Cli { path, kill: true };
+        let mut budget = handle_ext::Budget::default();
+        process_ext::IMAGE_PATH_CALLS.set(0);
+        let initial = find_locker(&cli, &mut budget, "scan").unwrap();
+        assert_eq!(process_ext::IMAGE_PATH_CALLS.get(), 0);
+        initial.print_results(Instant::now());
+        let count = process_ext::IMAGE_PATH_CALLS.get();
+        assert_eq!(count, initial.processes.len());
+        let fresh = find_locker(&cli, &mut budget, "confirmation").unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(initial.processes[&pid].same_identity(&fresh.processes[&pid]));
+        assert_eq!(process_ext::IMAGE_PATH_CALLS.get(), count);
     }
 
     #[test]
@@ -445,6 +468,6 @@ fn individual_timeouts_only_warn_for_empty_completed_scans() {
         path_ext::ScanMode::ReadOnly,
     )
     .unwrap();
-    scan.processes = describe_matches(HashMap::from([(pid, Rc::new(process))]), |p| p.image_path());
+    scan.processes.insert(pid, Rc::new(process));
     assert!(!scan.should_warn_timeout());
 }

@@ -43,6 +43,11 @@ pub struct Process {
     can_terminate: bool,
 }
 
+#[cfg(all(test, feature = "cli"))]
+thread_local! {
+    pub(crate) static IMAGE_PATH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Process {
     /// Keep the handle opened during PID lookup for display. These matches never
     /// grant permission to terminate a process.
@@ -119,6 +124,8 @@ impl Process {
     }
 
     pub fn image_path(&self) -> anyhow::Result<PathBuf> {
+        #[cfg(all(test, feature = "cli"))]
+        IMAGE_PATH_CALLS.set(IMAGE_PATH_CALLS.get() + 1);
         let units = string_ext::query_utf16(|buffer| {
             let mut length = buffer.len() as u32;
             // SAFETY: retained process handle and writable UTF-16 buffer are live.
