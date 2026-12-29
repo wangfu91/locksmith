@@ -4,16 +4,24 @@ Only answers yes after seeing exactly the PID of a disposable fixture process.
 Run without other scanners pointed at the temporary directory.
 """
 import argparse
-import re
 import os
+import queue
+import re
 import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import ExitStack
 from pathlib import Path
 
 from watches import pending_watches
 
+
+RESPONSE_TIMEOUT = 5
+PROMPT_TIMEOUT = 25
+SCAN_TIMEOUT = 12
+CLEANUP_TIMEOUT = 5
+FSUTIL_TIMEOUT = 10
 
 CHILD = """
 import sys
@@ -29,8 +37,66 @@ if input() == "reopen":
 """
 
 
+def stop(process):
+    """Stop only a process started by this driver and reap it before closing pipes."""
+    if process.poll() is None:
+        process.kill()
+    process.wait(timeout=CLEANUP_TIMEOUT)
+
+
+def cleanup(process):
+    """Close all parent pipe ends, even if stopping the child fails."""
+    with ExitStack() as pipes:
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                pipes.callback(pipe.close)
+        stop(process)
+
+
+def cancel_watchdog(timer):
+    """Join the timer before the scanner's cleanup callback runs."""
+    timer.cancel()
+    timer.join(CLEANUP_TIMEOUT)
+    if timer.is_alive():
+        raise TimeoutError("Scanner watchdog did not stop")
+
+
+def expect_line(child, expected):
+    """Read one fixture response. Stop a silent child before joining its reader."""
+    replies = queue.Queue(maxsize=1)
+    stage = expected.decode("ascii")
+
+    def read():
+        try:
+            line = child.stdout.readline()
+        except Exception as error:
+            replies.put(error)
+        else:
+            replies.put(line)
+
+    reader = threading.Thread(target=read, name=f"fixture-{stage}", daemon=True)
+    reader.start()
+    try:
+        try:
+            reply = replies.get(timeout=RESPONSE_TIMEOUT)
+        except queue.Empty:
+            stop(child)
+            raise TimeoutError(f"Fixture timed out waiting for {stage} after {RESPONSE_TIMEOUT}s") from None
+        if isinstance(reply, Exception):
+            raise RuntimeError(f"Failed to read fixture response for {stage}") from reply
+        if not reply:
+            raise RuntimeError(f"Fixture reached EOF waiting for {stage}")
+        if reply.strip() != expected:
+            raise RuntimeError(f"Expected fixture response {stage}, got {reply!r}")
+    finally:
+        reader.join(CLEANUP_TIMEOUT)
+        if reader.is_alive():
+            raise TimeoutError(f"Fixture reader for {stage} did not stop")
+
+
 def exercise(executable, case, root=None):
-    with tempfile.TemporaryDirectory(dir=root) as tmp:
+    """Run one confirmation scenario using only disposable file owners."""
+    with tempfile.TemporaryDirectory(dir=root) as tmp, ExitStack() as stack:
         target = Path(tmp) / "fixture.txt"
         target.touch()
         children = []
@@ -40,9 +106,9 @@ def exercise(executable, case, root=None):
                 [sys.executable, "-c", CHILD, str(target)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             )
+            stack.callback(cleanup, child)
             children.append(child)
-            if child.stdout.readline().strip() != b"ready":
-                raise RuntimeError("Fixture failed")
+            expect_line(child, b"ready")
             return child
 
         original = launch()
@@ -50,64 +116,74 @@ def exercise(executable, case, root=None):
             [executable, str(target), "--kill"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        watchdog = threading.Timer(25, scanner.kill)
+        stack.callback(cleanup, scanner)
+        expired = threading.Event()
+
+        def abort_prompt():
+            expired.set()
+            scanner.kill()
+
+        watchdog = threading.Timer(PROMPT_TIMEOUT, abort_prompt)
         watchdog.start()
         try:
             output = bytearray()
             while not output.endswith(b"(y/N): "):
                 byte = scanner.stdout.read(1)
                 if not byte:
+                    if expired.is_set():
+                        raise TimeoutError(f"Scanner prompt timed out after {PROMPT_TIMEOUT}s")
                     raise RuntimeError((output, scanner.stderr.read()))
                 output.extend(byte)
-            if re.findall(rb"pid: (\d+)", output) != [str(original.pid).encode()]:
-                raise RuntimeError("Unexpected candidate list, refusing confirmation")
-            if case in ("release", "exit", "switch", "replace"):
-                original.stdin.write(b"close\n")
-                original.stdin.flush()
-                if original.stdout.readline().strip() != b"closed":
-                    raise RuntimeError("Fixture did not release file")
-            if case == "replace":
-                target.rename(Path(tmp) / "old.txt")
-                target.touch()
-                original.stdin.write(b"reopen\n")
-                original.stdin.flush()
-                if original.stdout.readline().strip() != b"reopened":
-                    raise RuntimeError("Could not reopen replacement")
-            elif case == "exit":
-                original.communicate(b"exit\n", timeout=3)
-            elif case == "switch":
-                launch()
-
-            answer = b"n\n" if case == "cancel" else b"y\n"
-            out, err = scanner.communicate(answer, timeout=12)
-            if case == "budget":
-                assert original.poll() is None, "Incomplete revalidation must not terminate"
-                assert scanner.returncode == 2, (out, err)
-                return err
-            if case == "replace":
-                assert b"Target identity changed" in err, err
-            if case == "confirmed":
-                assert original.wait(timeout=3) == 1 and b"successfully for 1" in out
-            else:
-                assert all(p.poll() is None for p in children if case != "exit")
-            expected = 0 if case in ("cancel", "confirmed") else 1
-            assert scanner.returncode == expected, (case, out, err)
-            print(case, "passed")
         finally:
-            watchdog.cancel()
-            if scanner.poll() is None:
-                scanner.kill()
-                scanner.wait()
-            for child in children:
-                if child.poll() is None:
-                    child.communicate(b"\n\n", timeout=5)
+            cancel_watchdog(watchdog)
+        candidates = [line for line in output.splitlines() if line.strip().startswith(b"pid:")]
+        if candidates != [f"pid: {original.pid}".encode()] or original.poll() is not None:
+            raise RuntimeError("Unexpected candidate list, refusing confirmation")
+        if case in ("release", "exit", "switch", "replace"):
+            original.stdin.write(b"close\n")
+            original.stdin.flush()
+            expect_line(original, b"closed")
+        if case == "replace":
+            target.rename(Path(tmp) / "old.txt")
+            target.touch()
+            original.stdin.write(b"reopen\n")
+            original.stdin.flush()
+            expect_line(original, b"reopened")
+        elif case == "exit":
+            original.stdin.write(b"exit\n")
+            original.stdin.flush()
+            original.wait(timeout=CLEANUP_TIMEOUT)
+        elif case == "switch":
+            launch()
+
+        answer = b"n\n" if case == "cancel" else b"y\n"
+        try:
+            out, err = scanner.communicate(answer, timeout=SCAN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            stop(scanner)
+            # Finish the existing Windows pipe readers before closing the streams.
+            scanner.communicate(timeout=CLEANUP_TIMEOUT)
+            raise
+        if case == "budget":
+            assert original.poll() is None, "Incomplete revalidation must not terminate"
+            assert scanner.returncode == 2, (out, err)
+            return err
+        if case == "replace":
+            assert b"Target identity changed" in err, err
+        if case == "confirmed":
+            assert original.wait(timeout=CLEANUP_TIMEOUT) == 1 and b"successfully for 1" in out
+        else:
+            assert all(p.poll() is None for p in children if case != "exit")
+        expected = 0 if case in ("cancel", "confirmed") else 1
+        assert scanner.returncode == expected, (case, out, err)
+        print(case, "passed")
 
 
 def case_sensitive(executable):
     # Only change a new, empty fixture directory. Never confirm a termination here.
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", tmp, "enable"],
-                       check=True, capture_output=True)
+                       check=True, capture_output=True, timeout=FSUTIL_TIMEOUT)
         upper = Path(tmp) / "Report.txt"
         lower = Path(tmp) / "report.txt"
         upper.touch()
@@ -115,7 +191,7 @@ def case_sensitive(executable):
         with lower.open("rb"):
             for path, expected in [(upper, False), (lower, True)]:
                 result = subprocess.run([executable, str(path), "--kill"], input=b"n\n",
-                                        capture_output=True, timeout=12)
+                                        capture_output=True, timeout=SCAN_TIMEOUT)
                 assert result.returncode == 0, result
                 assert (f"pid: {os.getpid()}".encode() in result.stdout.splitlines()) == expected, result
     print("case-sensitive target passed")

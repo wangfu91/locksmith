@@ -131,3 +131,9 @@ python tests/filesystems.py $exe $env:TEMP --strict
 
 The last two drivers can terminate a disposable Python child. They send
 confirmation only when the displayed list contains exactly that child's PID.
+
+Run `python -B tests/test_kill_revalidation.py` to check the driver itself.
+It uses disposable Python processes and a simulated scanner to test missing
+or invalid replies, startup failures, prompt timeouts and cleanup. Each
+fixture response has a separate deadline. The test runner also limits the
+whole suite to 45 seconds. No installed CLI or extra packages are required.
