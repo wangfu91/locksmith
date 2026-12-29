@@ -14,8 +14,9 @@ env:
 
 jobs:
   build:
-
+    name: Rust checks
     runs-on: windows-latest
+    timeout-minutes: 20
 
     steps:
     - uses: actions/checkout@v7
@@ -37,3 +38,27 @@ jobs:
       run: cargo clippy --all-targets --no-default-features --locked -- -D warnings
     - name: Test library-only mode and documentation examples
       run: cargo test --no-default-features --locked
+    - name: Build documentation including private items
+      run: cargo doc --locked --no-deps --document-private-items
+
+  windows-integration:
+    name: Windows integration tests
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+    - name: Build CLI
+      run: cargo build --locked --bin locksmith
+    - name: Test revalidation driver
+      run: python -B tests/test_kill_revalidation.py
+    - name: Test stalled handles
+      run: python -B tests/stalled_handles.py target/debug/locksmith.exe
+    - name: Test termination revalidation
+      run: python -B tests/kill_revalidation.py target/debug/locksmith.exe
