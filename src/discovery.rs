@@ -17,14 +17,12 @@ pub(crate) struct Discovery {
     pub(crate) module_error: Option<anyhow::Error>,
 }
 
-/// Combines handle and module matches. Module scanning skips existing matches
-/// and the host process when the scan policy excludes it.
+/// Scan other processes only. The scanner also maps its own executable
+/// and DLLs, which must never count as evidence of an external holder.
 pub(crate) fn discover(target: &path_ext::Target, budget: &mut handle_ext::Budget) -> Discovery {
     let handles = handle_ext::enum_handles(target, budget);
     let mut excluded_pids: HashSet<_> = handles.processes.keys().copied().collect();
-    if !target.scan_mode().includes_host() {
-        excluded_pids.insert(std::process::id());
-    }
+    excluded_pids.insert(std::process::id());
     let modules = process_ext::scan_process_modules(target, &excluded_pids);
     Discovery::merge(handles, modules)
 }

@@ -332,28 +332,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn active_lookup_only_marks_the_cli_partial_when_host_handles_are_needed() {
+    fn neither_scan_mode_reports_the_scanner_itself() {
         let _guard = crate::workers::isolate_workers();
-        let (resume, wait) = std::sync::mpsc::channel::<()>();
-        crate::workers::spawn_lookup(move || {
-            let _ = wait.recv();
-        })
-        .unwrap();
-        let cli = Cli {
-            path: std::env::current_exe().unwrap(),
-            kill: false,
-        };
-        let result = scan_target(&cli, &mut handle_ext::Budget::default(), "scan").unwrap();
-        assert!(result.processes.contains_key(&std::process::id()));
-        assert_eq!(scan_status(result.partial), ExitCode::from(2));
-        assert!(result.check_warning().is_none());
-
-        let kill = Cli { kill: true, ..cli };
-        let confirmation =
-            scan_target(&kill, &mut handle_ext::Budget::default(), "confirmation").unwrap();
-        drop(resume);
-        assert!(!confirmation.processes.contains_key(&std::process::id()));
-        assert_eq!(scan_status(confirmation.partial), ExitCode::SUCCESS);
+        let path = std::env::current_exe().unwrap();
+        let _held = std::fs::File::open(&path).unwrap();
+        for kill in [false, true] {
+            let cli = Cli {
+                path: path.clone(),
+                kill,
+            };
+            let result = scan_target(&cli, &mut handle_ext::Budget::default(), "scan").unwrap();
+            assert!(!result.processes.contains_key(&std::process::id()));
+            assert_eq!(scan_status(result.partial), ExitCode::SUCCESS);
+        }
     }
 
     #[test]

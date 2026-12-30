@@ -4,6 +4,8 @@
 
 ### Scanning and CLI
 
+- Scans exclude the running Locksmith process. A separate instance can still appear in the results.
+
 - A stalled handle query no longer holds up the entire scan indefinitely.
   The scanner defers other potentially blocked handles and can ask Windows
   for additional matches during read-only scans.

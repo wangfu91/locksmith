@@ -195,18 +195,19 @@ struct FileSnapshot {
     known_file_type: bool,
 }
 
-/// Keeps only candidate slots so a retry never holds two full system tables.
+/// Identify the file type from our live target before filtering our own PID.
+/// Even a worker duplicate pinned by another thread is internal to the CLI.
 fn file_snapshot(target_value: usize) -> anyhow::Result<FileSnapshot> {
     const SYSTEM_EXTENDED_HANDLE_INFORMATION: SYSTEM_INFORMATION_CLASS =
         SYSTEM_INFORMATION_CLASS(64);
     let buffer = nt_ext::nt_query_information_loop(SYSTEM_EXTENDED_HANDLE_INFORMATION)?;
-    let file_type = file_object_type(
-        handle_entries(&buffer)?,
-        std::process::id() as usize,
-        target_value,
-    );
+    let scanner = std::process::id() as usize;
+    let file_type = file_object_type(handle_entries(&buffer)?, scanner, target_value);
     let mut slots = Vec::new();
-    for entry in handle_entries(&buffer)?.filter(|entry| is_file_candidate(*entry, file_type)) {
+    for entry in handle_entries(&buffer)? {
+        if entry.unique_process_id == scanner || !is_file_candidate(entry, file_type) {
+            continue;
+        }
         if let Ok(pid) = u32::try_from(entry.unique_process_id) {
             slots.try_reserve(1)?;
             slots.push((pid, entry.handle_value));
@@ -1332,27 +1333,16 @@ mod tests {
     }
 
     #[test]
-    fn target_query_handle_is_excluded_but_other_own_file_handles_match() -> anyhow::Result<()> {
-        let _guard = crate::workers::isolate_workers();
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("held.txt");
-        std::fs::write(&path, b"test")?;
-        let target = Target::open(&path)?;
-        let first = enum_handles(&target, &mut Budget::default());
-        if let Some(error) = first.error {
-            return Err(error);
-        }
-        assert!(!first.processes.contains_key(&std::process::id()));
-        let held = std::fs::File::open(&path)?;
-        let second = enum_handles(&target, &mut Budget::default());
-        if let Some(error) = second.error {
-            return Err(error);
-        }
-        assert!(second.processes.contains_key(&std::process::id()));
-        drop(held);
-        drop(target);
-        dir.close()?;
-        Ok(())
+    fn file_snapshot_uses_the_target_as_a_sample_but_excludes_all_scanner_handles() {
+        let held = tempfile::NamedTempFile::new().unwrap();
+        let target = Target::open(held.path()).unwrap();
+        let snapshot = file_snapshot(target.handle().0 as usize).unwrap();
+        assert!(
+            snapshot
+                .slots
+                .iter()
+                .all(|&(pid, _)| pid != std::process::id())
+        );
     }
 
     #[test]
@@ -1394,17 +1384,5 @@ mod tests {
         let mut overflow = vec![0; 2 * word];
         overflow[..word].copy_from_slice(&usize::MAX.to_ne_bytes());
         assert!(handle_entries(&overflow).is_err());
-    }
-
-    #[test]
-    fn enum_handles_finds_current_process_holding_target() {
-        let _guard = crate::workers::isolate_workers();
-        let executable = std::env::current_exe().unwrap();
-        let held = std::fs::File::open(&executable).unwrap();
-        let target = Target::open(&executable).unwrap();
-        let scan = enum_handles(&target, &mut Budget::default());
-        assert!(scan.error.is_none());
-        assert!(scan.processes.contains_key(&std::process::id()));
-        drop(held);
     }
 }

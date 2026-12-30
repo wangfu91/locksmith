@@ -149,3 +149,24 @@ fn help_and_argument_errors_have_expected_statuses() {
         Some(2)
     );
 }
+
+#[test]
+fn scanning_the_cli_image_finds_an_external_holder_but_not_the_scanner() -> anyhow::Result<()> {
+    let exe = env!("CARGO_BIN_EXE_locksmith");
+    let _held = std::fs::File::open(exe)?;
+    let child = Command::new(exe)
+        .arg(exe)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let scanner = child.id();
+    let output = child.wait_with_output()?;
+    assert_found_this_process(&output);
+    let scanner_row = format!("pid: {scanner}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == scanner_row)
+    );
+    Ok(())
+}
