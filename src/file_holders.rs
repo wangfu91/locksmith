@@ -248,6 +248,8 @@ fn lookup_verified_holders(
     let initial_pids = query_pids(*original_handle, deadline)?;
     let mut candidates = open_candidates(initial_pids, deadline)?;
 
+    // A PID may have been reused before open_candidates acquired its handle.
+    // Require the PID to still be a holder while we retain that process handle.
     let reopened_target = open_matching(requested_path, &file_identity, nt_path, deadline)?;
     let confirmed_pids = query_pids(reopened_target.handle(), deadline)?;
 

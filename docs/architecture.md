@@ -56,6 +56,15 @@ Only live candidates present in both replies survive the path and identity
 checks. On FAT32 and exFAT, the volume and file index can supplement path
 checks when the full file ID is unavailable. This fallback is for display only.
 
+Why query twice? The first reply contains only PIDs. If a holder exits before
+we open its process handle, we may open an unrelated process with the same
+PID. Checking that handle for liveness alone would accept the wrong process.
+The second query excludes it if it does not use the file. This favors avoiding
+false matches over keeping every initial match. A process that closes the file
+between queries can drop out, and a failed second query discards the entire
+supplemental result. Neither observation guarantees who holds the file later.
+The [lookup tests](../src/file_holders.rs) cover missing and failed second replies.
+
 Why keep the regular scan? The lookup cannot identify descendants of a
 directory or distinguish two hard-link names for the same file. It may also
 be unavailable. An empty reply does not establish that the path is unused.
