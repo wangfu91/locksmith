@@ -8,6 +8,7 @@ use crate::{
 use std::{
     collections::HashSet,
     os::windows::io::{BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
+    path::Path,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -125,12 +126,7 @@ fn identity(handle: HANDLE, deadline: Instant) -> Option<Identity> {
 }
 
 /// Reopens the path and requires a single link, the same NT path and matching identity.
-fn open_matching(
-    path: &std::path::Path,
-    id: &Identity,
-    name: &std::path::Path,
-    deadline: Instant,
-) -> Option<Target> {
+fn open_matching(path: &Path, id: &Identity, name: &Path, deadline: Instant) -> Option<Target> {
     let fresh = Target::open_until(path, Some(deadline)).ok()?;
     (fresh.single_link && fresh.nt_path == name && identity(fresh.handle(), deadline)? == *id)
         .then_some(fresh)
@@ -216,47 +212,105 @@ fn open_candidates(first: HashSet<u32>, deadline: Instant) -> Option<Vec<(u32, O
     Some(candidates)
 }
 
-/// Query the original handle and a fresh open of the requested path under one
-/// deadline. Keep only live processes seen in both replies after verifying
-/// that the path still identifies the target.
+/// Runs a read-only lookup with an independent target handle so the worker
+/// can finish safely even if the caller stops waiting.
 pub fn lookup(target: &Target, timeout: Duration) -> Lookup {
     // SAFETY: the target owns the source through duplication. Only the
     // independent duplicate crosses the worker boundary.
-    let source = unsafe { BorrowedHandle::borrow_raw(target.handle().0) };
-    let Ok(original) = source.try_clone_to_owned() else {
+    let source_handle = unsafe { BorrowedHandle::borrow_raw(target.handle().0) };
+    let Ok(duplicate) = source_handle.try_clone_to_owned() else {
         return Lookup::default();
     };
-    let path = target.requested_path.clone();
-    let name = target.nt_path.clone();
+    let requested_path = target.requested_path.clone();
+    let nt_path = target.nt_path.clone();
     let deadline = Instant::now() + timeout;
     bounded(deadline, move || {
-        if Instant::now() >= deadline {
-            return None;
-        }
-        // SAFETY: transfer the independently owned duplicate exactly once.
-        let original = unsafe { Owned::new(HANDLE(original.into_raw_handle())) };
-        let id = identity(*original, deadline)?;
-        let first = query(*original, deadline)?;
-        let mut candidates = open_candidates(first, deadline)?;
-        // Query the current path independently. Reject renamed originals even
-        // when a replacement happens to occupy the same FAT directory slot.
-        let fresh = open_matching(&path, &id, &name, deadline)?;
-        let second = query(fresh.handle(), deadline)?;
-        if Instant::now() >= deadline || handle_to_nt_path(&original).ok()? != name {
-            return None;
-        }
-        let _guard = open_matching(&path, &id, &name, deadline)?;
-        // A live retained handle across the second query prevents PID reuse.
-        candidates.retain(|(pid, h)| {
-            Instant::now() < deadline && second.contains(pid) && Process::is_running(h)
-        });
-        (Instant::now() < deadline).then_some(candidates)
+        lookup_verified_holders(duplicate, &requested_path, &nt_path, deadline, query)
     })
+}
+
+/// Keeps live candidates seen on both the original file and a fresh open of
+/// the requested path. An expired deadline or failed verification discards
+/// the entire result.
+fn lookup_verified_holders(
+    duplicate: OwnedHandle,
+    requested_path: &Path,
+    nt_path: &Path,
+    deadline: Instant,
+    mut query_pids: impl FnMut(HANDLE, Instant) -> Option<HashSet<u32>>,
+) -> Option<Vec<(u32, OwnedHandle)>> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    // SAFETY: transfer the independently owned duplicate exactly once.
+    let original_handle = unsafe { Owned::new(HANDLE(duplicate.into_raw_handle())) };
+    let file_identity = identity(*original_handle, deadline)?;
+    let initial_pids = query_pids(*original_handle, deadline)?;
+    let mut candidates = open_candidates(initial_pids, deadline)?;
+
+    let reopened_target = open_matching(requested_path, &file_identity, nt_path, deadline)?;
+    let confirmed_pids = query_pids(reopened_target.handle(), deadline)?;
+
+    // Reject renamed originals even if a replacement reused the FAT directory slot.
+    if Instant::now() >= deadline || handle_to_nt_path(&original_handle).ok()? != nt_path {
+        return None;
+    }
+    // Recheck the path after the second query and keep the file open during filtering.
+    let _verified_target = open_matching(requested_path, &file_identity, nt_path, deadline)?;
+
+    // Check the process handles retained across the second query, not freshly opened PIDs.
+    candidates.retain(|(pid, process_handle)| {
+        Instant::now() < deadline
+            && confirmed_pids.contains(pid)
+            && Process::is_running(process_handle)
+    });
+    (Instant::now() < deadline).then_some(candidates)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expired_lookup_never_queries_the_file() {
+        let path = std::env::current_exe().unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        assert!(
+            lookup_verified_holders(file.into(), &path, &path, Instant::now(), |_, _| {
+                panic!("query started after deadline")
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn lookup_requires_a_second_reply_and_keeps_only_confirmed_candidates() {
+        let path = std::env::current_exe().unwrap();
+        let target = Target::open(&path).unwrap();
+        // Simulate PID replies only. Use a real live process for the handle checks.
+        let pid = std::process::id();
+        let run = |second| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut replies = [Some(HashSet::from([pid])), second].into_iter();
+            let result = lookup_verified_holders(
+                std::fs::File::open(&path).unwrap().into(),
+                &path,
+                &target.nt_path,
+                deadline,
+                |_, end| {
+                    assert_eq!(end, deadline);
+                    replies.next().unwrap()
+                },
+            );
+            assert_eq!(replies.len(), 0);
+            result
+        };
+        let confirmed = run(Some(HashSet::from([pid]))).unwrap();
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(confirmed[0].0, pid);
+        assert!(run(Some(HashSet::new())).unwrap().is_empty());
+        assert!(run(None).is_none());
+    }
+
     #[test]
     fn detects_missing_or_replaced_target() {
         let root = std::env::temp_dir().join(format!("locksmith-rename-{}", std::process::id()));
@@ -281,7 +335,24 @@ mod tests {
         assert!(query(original.handle(), Instant::now()).is_none());
         assert!(check());
         assert_eq!(original.verify_path().is_ok(), can_kill);
-        std::fs::rename(&a, &b).unwrap();
+        let mut calls = 0;
+        let result = lookup_verified_holders(
+            std::fs::File::open(&a).unwrap().into(),
+            &a,
+            &original.nt_path,
+            Instant::now() + Duration::from_secs(5),
+            |_, _| {
+                calls += 1;
+                if calls == 2 {
+                    std::fs::rename(&a, &b).unwrap();
+                    std::fs::write(&a, []).unwrap();
+                }
+                Some(HashSet::from([std::process::id()]))
+            },
+        );
+        assert_eq!(calls, 2);
+        assert!(result.is_none());
+        std::fs::remove_file(&a).unwrap();
         assert!(!check());
         assert!(original.verify_path().is_err());
         std::fs::write(&a, []).unwrap();
