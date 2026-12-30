@@ -156,14 +156,15 @@ struct Discovery {
     module_error: Option<anyhow::Error>,
 }
 
-/// Combines handle and module matches under the target's scan policy.
+/// Combines handle and module matches. Module scanning skips existing matches
+/// and the host process when the scan policy excludes it.
 fn discover(target: &path_ext::Target, budget: &mut handle_ext::Budget) -> Discovery {
     let handles = handle_ext::enum_handles(target, budget);
-    let mut known: HashSet<_> = handles.processes.keys().copied().collect();
+    let mut excluded_pids: HashSet<_> = handles.processes.keys().copied().collect();
     if !target.scan_mode().includes_host() {
-        known.insert(std::process::id());
+        excluded_pids.insert(std::process::id());
     }
-    let modules = process_ext::scan_process_modules(target, &known);
+    let modules = process_ext::scan_process_modules(target, &excluded_pids);
     Discovery::merge(handles, modules)
 }
 

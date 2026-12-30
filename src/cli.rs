@@ -68,7 +68,7 @@ fn has_standalone_console() -> bool {
 fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
     let start = Instant::now();
     let mut budget = handle_ext::Budget::default();
-    let scan = find_locker(cli, &mut budget, "scan")?;
+    let scan = scan_target(cli, &mut budget, "scan")?;
     scan.print_results(start);
     if !cli.kill || scan.processes.is_empty() {
         return Ok(scan_status(scan.partial));
@@ -102,7 +102,7 @@ fn confirm_and_terminate(
     }
 
     // Re-scan after user interaction. Never terminate a newly discovered PID.
-    let fresh = find_locker(cli, budget, "confirmation")?;
+    let fresh = scan_target(cli, budget, "confirmation")?;
     scan.target.verify_identity(&fresh.target)?;
     if fresh.partial {
         eprintln!("Confirmation scan incomplete. No processes terminated.");
@@ -246,8 +246,9 @@ impl ScanResult {
     }
 }
 
-/// Retains the target and matching processes without querying display metadata.
-fn find_locker(
+/// Scans the requested target and retains matches for display or termination
+/// revalidation without querying display metadata.
+fn scan_target(
     cli: &Cli,
     budget: &mut handle_ext::Budget,
     stage: &str,
@@ -332,14 +333,14 @@ mod tests {
             path: std::env::current_exe().unwrap(),
             kill: false,
         };
-        let result = find_locker(&cli, &mut handle_ext::Budget::default(), "scan").unwrap();
+        let result = scan_target(&cli, &mut handle_ext::Budget::default(), "scan").unwrap();
         assert!(result.processes.contains_key(&std::process::id()));
         assert_eq!(scan_status(result.partial), ExitCode::from(2));
         assert!(!result.should_warn_timeout());
 
         let kill = Cli { kill: true, ..cli };
         let confirmation =
-            find_locker(&kill, &mut handle_ext::Budget::default(), "confirmation").unwrap();
+            scan_target(&kill, &mut handle_ext::Budget::default(), "confirmation").unwrap();
         drop(resume);
         assert!(!confirmation.processes.contains_key(&std::process::id()));
         assert_eq!(scan_status(confirmation.partial), ExitCode::SUCCESS);
@@ -388,12 +389,12 @@ mod tests {
         let cli = Cli { path, kill: true };
         let mut budget = handle_ext::Budget::default();
         process_ext::IMAGE_PATH_CALLS.set(0);
-        let initial = find_locker(&cli, &mut budget, "scan").unwrap();
+        let initial = scan_target(&cli, &mut budget, "scan").unwrap();
         assert_eq!(process_ext::IMAGE_PATH_CALLS.get(), 0);
         initial.print_results(Instant::now());
         let count = process_ext::IMAGE_PATH_CALLS.get();
         assert_eq!(count, initial.processes.len());
-        let fresh = find_locker(&cli, &mut budget, "confirmation").unwrap();
+        let fresh = scan_target(&cli, &mut budget, "confirmation").unwrap();
         let pid = child.id();
         child.wait().unwrap();
         assert!(initial.processes[&pid].same_identity(&fresh.processes[&pid]));

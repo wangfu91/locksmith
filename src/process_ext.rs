@@ -157,15 +157,15 @@ impl Process {
         Ok(())
     }
 }
-/// Checks unmatched processes for loaded modules using the target's scan mode.
+/// Checks loaded modules in processes not excluded by the caller.
 pub fn scan_process_modules(
     target: &Target,
-    already_matched: &HashSet<u32>,
+    excluded_pids: &HashSet<u32>,
 ) -> anyhow::Result<Vec<Rc<Process>>> {
     let mut processes = Vec::new();
     for entry in process_snapshot()? {
         let pid = entry.th32ProcessID;
-        if pid == 0 || already_matched.contains(&pid) {
+        if pid == 0 || excluded_pids.contains(&pid) {
             continue;
         }
         let process = match Process::open(
@@ -315,13 +315,15 @@ fn mapped_module_path(process: &Owned<HANDLE>, module: HMODULE) -> anyhow::Resul
 }
 
 #[cfg(test)]
-fn get_module_name(
-    safe_process_handle: &Owned<HANDLE>,
+/// Returns the full file path reported by the loader for a module or,
+/// when no module is supplied, the process executable.
+fn module_file_path(
+    process_handle: &Owned<HANDLE>,
     module: Option<HMODULE>,
 ) -> anyhow::Result<PathBuf> {
     let buffer = string_ext::query_utf16(|buffer| {
         let length =
-            unsafe { GetModuleFileNameExW(Some(**safe_process_handle), module, buffer) } as usize;
+            unsafe { GetModuleFileNameExW(Some(**process_handle), module, buffer) } as usize;
         if length == 0 {
             return Err(Error::from_thread().into());
         }
@@ -578,7 +580,7 @@ mod tests {
         let modules = &modules[..needed as usize / std::mem::size_of::<HMODULE>()];
         assert!(modules.len() >= 2);
         for &module in modules.iter().take(2) {
-            let loader_path = get_module_name(&process, Some(module)).unwrap();
+            let loader_path = module_file_path(&process, Some(module)).unwrap();
             // This control explicitly opens our own known executable/DLL, not a foreign path.
             let expected = crate::path_ext::win32_path_to_nt_path(loader_path).unwrap();
             assert_eq!(mapped_module_path(&process, module).unwrap(), expected);

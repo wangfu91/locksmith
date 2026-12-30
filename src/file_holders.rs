@@ -384,7 +384,8 @@ mod tests {
 }
 
 #[cfg(test)]
-mod compatibility_tests {
+/// Checks how lookup deadlines distinguish stalls from unavailable results.
+mod deadline_tests {
     use super::*;
     #[test]
     fn worker_expiry_is_counted_even_when_reply_is_already_queued() {

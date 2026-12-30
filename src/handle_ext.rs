@@ -130,7 +130,8 @@ enum Pass {
 /// Candidate slots and whether the snapshot identified the file object type.
 struct FileSnapshot {
     slots: Vec<HandleSlot>,
-    known_type: bool,
+    /// Whether the snapshot was filtered using the File object type index.
+    known_file_type: bool,
 }
 
 /// Keeps only candidate slots so a retry never holds two full system tables.
@@ -152,7 +153,7 @@ fn file_snapshot(target_value: usize) -> anyhow::Result<FileSnapshot> {
     }
     Ok(FileSnapshot {
         slots,
-        known_type: file_type.is_some(),
+        known_file_type: file_type.is_some(),
     })
 }
 
@@ -236,11 +237,14 @@ pub fn enum_handles(target: &Target, budget: &mut Budget) -> HandleScan {
             reclaimed: Pending::new(),
         };
         while let Some(pending) = batcher.next_batch(&scan, &deferred, &mut cache) {
-            let active =
-                match Worker::get_or_start(&mut worker, snapshot.known_type, &target.matcher) {
-                    Ok(active) => active,
-                    Err(error) => return scan.start_failed(error),
-                };
+            let active = match Worker::get_or_start(
+                &mut worker,
+                snapshot.known_file_type,
+                &target.matcher,
+            ) {
+                Ok(active) => active,
+                Err(error) => return scan.start_failed(error),
+            };
             let probe = pass == Pass::Initial && scan.timeouts > 0;
             let mut outcome = active.run(pending, probe);
             scan.merge_batch(&mut outcome, &mut deferred, &cache);
@@ -402,17 +406,17 @@ impl Worker {
     /// Reuses the live worker across passes. Only a new worker captures the snapshot's type hint.
     fn get_or_start<'a>(
         worker: &'a mut Option<Self>,
-        known_type: bool,
+        known_file_type: bool,
         matcher: &Matcher,
     ) -> std::io::Result<&'a Self> {
         match worker {
             Some(active) => Ok(active),
-            None => Ok(worker.insert(Self::start(known_type, matcher.clone())?)),
+            None => Ok(worker.insert(Self::start(known_file_type, matcher.clone())?)),
         }
     }
 
     /// Starts a worker that processes one batch at a time outside the scanner thread.
-    fn start(known: bool, matcher: Matcher) -> std::io::Result<Self> {
+    fn start(known_file_type: bool, matcher: Matcher) -> std::io::Result<Self> {
         let (jobs, rx) = mpsc::channel::<Arc<Mutex<Batch>>>();
         let (tx, done) = mpsc::channel();
         crate::workers::spawn(move |permit| {
@@ -429,7 +433,7 @@ impl Worker {
                         drop(handle);
                         Ok(Query::Skip)
                     } else {
-                        query(handle, known, probe, &matcher)
+                        query(handle, known_file_type, probe, &matcher)
                     };
                     permit.set_current(None);
                     batch = job.lock().unwrap();
@@ -1180,9 +1184,8 @@ mod tests {
         assert!(handle_entries(&overflow).is_err());
     }
 
-    // cargo test test_enum_handles -- --nocapture
     #[test]
-    fn test_enum_handles() {
+    fn enum_handles_finds_current_process_holding_target() {
         let _guard = crate::workers::isolate_workers();
         let executable = std::env::current_exe().unwrap();
         let held = std::fs::File::open(&executable).unwrap();
