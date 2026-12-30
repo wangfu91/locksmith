@@ -94,6 +94,19 @@ def expect_line(child, expected):
             raise TimeoutError(f"Fixture reader for {stage} did not stop")
 
 
+def verify_candidate(output, original):
+    """Require the complete single-owner prompt before allowing a scripted answer."""
+    prompt = (
+        rb"Found 1 locker\(s\) in \d+\.\d{2}s:\n\n"
+        rb"pid: (\d+)\nname: [^\r\n]+\npath: [^\r\n]+\n\n"
+        rb"WARNING: Forcefully terminating these processes can cause data loss\.\n"
+        rb"Proceed with termination\? \(y/N\): "
+    )
+    match = re.fullmatch(prompt, output.replace(b"\r\n", b"\n"))
+    if not match or match[1] != str(original.pid).encode() or original.poll() is not None:
+        raise RuntimeError("Unexpected candidate list, refusing confirmation")
+
+
 def exercise(executable, case, root=None):
     """Run one confirmation scenario using only disposable file owners."""
     with tempfile.TemporaryDirectory(dir=root) as tmp, ExitStack() as stack:
@@ -136,9 +149,7 @@ def exercise(executable, case, root=None):
                 output.extend(byte)
         finally:
             cancel_watchdog(watchdog)
-        candidates = [line for line in output.splitlines() if line.strip().startswith(b"pid:")]
-        if candidates != [f"pid: {original.pid}".encode()] or original.poll() is not None:
-            raise RuntimeError("Unexpected candidate list, refusing confirmation")
+        verify_candidate(output, original)
         if case in ("release", "exit", "switch", "replace"):
             original.stdin.write(b"close\n")
             original.stdin.flush()

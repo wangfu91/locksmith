@@ -29,8 +29,16 @@ class RevalidationTests(unittest.TestCase):
                 if fault == "startup":
                     raise FileNotFoundError("scanner startup")
                 pid = processes[0].pid
-                candidates = f"pid: {pid}" + ("\npid: 0" if fault == "extra" else "")
-                script = f"print({candidates!r}); input('(y/N): ')"
+                header = "Found 1 locker(s) in 0.12s:\n\n"
+                if fault == "count":
+                    header = "Found 2 locker(s) in 0.12s:\n\n"
+                elif fault == "missing_header":
+                    header = ""
+                candidate = f"pid: {pid if fault != 'wrong_pid' else 0}\nname: fixture\npath: fixture\n\n"
+                extra = {"extra": "pid: 0\n", "prefixed": "[2] pid: 0\n"}.get(fault, "")
+                warning = "WARNING: Forcefully terminating these processes can cause data loss."
+                output = header + candidate + extra + warning
+                script = f"print({output!r}); input('Proceed with termination? (y/N): ')"
                 if fault == "prompt":
                     script = "input()"
                 elif fault == "scan":
@@ -86,11 +94,14 @@ class RevalidationTests(unittest.TestCase):
             with self.subTest(fault=fault), self.assertRaisesRegex(TimeoutError, response):
                 self.exercise(case, fault)
 
+    def test_refuses_ambiguous_candidates(self):
+        for fault in ("extra", "prefixed", "count", "missing_header", "wrong_pid"):
+            with self.subTest(fault=fault), self.assertRaisesRegex(RuntimeError, "refusing confirmation"):
+                self.exercise("confirmed", fault)
+
     def test_scanner_failures(self):
         with self.assertRaises(FileNotFoundError):
             self.exercise("cancel", "startup")
-        with self.assertRaisesRegex(RuntimeError, "refusing confirmation"):
-            self.exercise("confirmed", "extra")
         with self.assertRaisesRegex(TimeoutError, "prompt"):
             self.exercise("cancel", "prompt")
         with self.assertRaises(subprocess.TimeoutExpired):
