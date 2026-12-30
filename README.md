@@ -45,7 +45,11 @@ Options:
 
 ### Reading the results
 
-Locksmith lists other processes using the path. It excludes its own process, including its executable, loaded DLLs and temporary handles. It may miss processes that exit during the scan, cannot be accessed, or have pending I/O. A directory scan can miss a process whose only open handle is stalled on a child path.
+Locksmith lists other processes using the path. It excludes its own process,
+including its executable, loaded DLLs and temporary handles. Other instances
+of Locksmith can still appear. A scan can miss processes that exit, cannot
+be accessed or have pending I/O. For example, a directory scan can miss a
+process whose only open handle is stalled on a child path.
 
 - If Locksmith finds a match, individual timeouts and skipped blocked checks stay silent.
 - If no match is found and a check timed out or was skipped due to a pending query, Locksmith warns that the path may still be in use.

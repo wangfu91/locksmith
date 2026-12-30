@@ -38,9 +38,6 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --all-targets --all-features --locked
 
-      - name: Test library-only mode and documentation examples
-        run: cargo test --no-default-features --locked
-
       - name: Verify package
         run: cargo package --locked
 

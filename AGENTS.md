@@ -1,6 +1,6 @@
 # Working on Locksmith
 
-Locksmith is a Windows CLI and Rust library. Read [the scan design](docs/architecture.md)
+Locksmith is a Windows CLI. Read [the scan design](docs/architecture.md)
 before changing how the program discovers or terminates processes. The
 [README](README.md) describes the CLI contract, including warnings and exit codes.
 
@@ -14,11 +14,18 @@ cargo fmt --all -- --check
 cargo build --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-targets --all-features --locked
-cargo clippy --all-targets --no-default-features --locked -- -D warnings
-cargo test --no-default-features --locked
+cargo doc --locked --no-deps --document-private-items
 ```
 
-For documentation changes, run `cargo doc --locked --no-deps --document-private-items`.
+Run the separate Windows integration checks with Python 3.12 and a local
+NTFS temporary directory. Run the drivers one at a time.
+
+```powershell
+python -B tests/test_kill_revalidation.py
+python -B tests/stalled_handles.py target/debug/locksmith.exe
+python -B tests/kill_revalidation.py target/debug/locksmith.exe
+```
+
 Write documentation in English. Keep Rustdoc focused on behavior and constraints.
 Explain unsafe calls next to the code that upholds their safety requirements.
 

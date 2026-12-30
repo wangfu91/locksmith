@@ -34,10 +34,6 @@ jobs:
       run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
     - name: Run tests
       run: cargo test --workspace --all-targets --all-features --locked --verbose
-    - name: Check the library without CLI dependencies
-      run: cargo clippy --all-targets --no-default-features --locked -- -D warnings
-    - name: Test library-only mode and documentation examples
-      run: cargo test --no-default-features --locked
     - name: Build documentation including private items
       run: cargo doc --locked --no-deps --document-private-items
 
