@@ -29,8 +29,8 @@ fn main() -> ExitCode {
 
     if report.has_warnings() {
         eprintln!(
-            "Some processes may be missing. Timed-out queries: {}",
-            report.timeouts
+            "Some processes may be missing. Timed-out queries: {}. Skipped blocked checks: {}.",
+            report.timeouts, report.skipped_blocked_handles
         );
         if report.host_handles_skipped {
             eprintln!("Some application handles were skipped.");

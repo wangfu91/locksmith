@@ -167,6 +167,11 @@ def exercise(executable, case, root=None):
         elif case == "switch":
             launch()
 
+        if case == "budget":
+            # Only newly opened objects should consume the remaining budget.
+            fresh = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            stack.enter_context(pending_watches(fresh, 9))
+
         answer = b"n\n" if case == "cancel" else b"y\n"
         try:
             out, err = scanner.communicate(answer, timeout=SCAN_TIMEOUT)
@@ -182,6 +187,7 @@ def exercise(executable, case, root=None):
         if case == "replace":
             assert b"Target identity changed" in err, err
         if case == "confirmed":
+            assert not err, err
             assert original.wait(timeout=CLEANUP_TIMEOUT) == 1 and b"successfully for 1" in out
         else:
             assert all(p.poll() is None for p in children if case != "exit")
@@ -210,9 +216,10 @@ def case_sensitive(executable):
 
 def shared_budget(executable):
     # Nine unrelated directory watches leave fewer than nine stalls for
-    # confirmation. A per-scan budget would incorrectly allow termination.
+    # confirmation. The same nine must not be charged a second time.
     with tempfile.TemporaryDirectory() as root:
         with pending_watches(Path(root), 9):
+            exercise(executable, "confirmed")
             err = exercise(executable, "budget")
             assert b"Warning: scan:" not in err, err
             match = re.search(rb"Warning: confirmation: Scan stopped at the timeout limit \((\d+) timeouts", err)

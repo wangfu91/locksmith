@@ -142,6 +142,17 @@ pub(crate) fn spawn(job: impl FnOnce(&Permit<'_>) + Send + 'static) -> io::Resul
     Ok(())
 }
 
+/// Give the retiring scan worker a bounded opportunity to return its slot.
+/// Availability is only a hint. The lookup must still reserve a slot atomically.
+pub(crate) fn wait_for_free_slot() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(5);
+    while !SLOTS.iter().any(|slot| slot.load() == SlotState::Free)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::yield_now();
+    }
+}
+
 /// Starts a target PID lookup that keeps its slot until it finishes,
 /// even if the caller times out.
 pub(crate) fn spawn_lookup(job: impl FnOnce() + Send + 'static) -> io::Result<()> {
@@ -172,6 +183,14 @@ pub(crate) fn isolate_workers() -> std::sync::MutexGuard<'static, ()> {
         std::thread::sleep(Duration::from_millis(1));
     }
     guard
+}
+
+/// Hold slots without native I/O while a test owns the worker isolation lock.
+#[cfg(test)]
+pub(crate) fn hold_scan_slots(count: usize) -> Vec<Permit<'static>> {
+    (0..count)
+        .map(|_| reserve(&SLOTS, WorkerKind::Scan).unwrap())
+        .collect()
 }
 
 #[cfg(test)]

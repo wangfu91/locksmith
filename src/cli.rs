@@ -194,14 +194,28 @@ fn terminate_all(
 struct ScanResult {
     target: path_ext::Target,
     timed_out: bool,
+    skipped_blocked: bool,
     unverified: bool,
     processes: ProcessMatches,
     partial: bool,
 }
 
 impl ScanResult {
-    fn should_warn_timeout(&self) -> bool {
-        self.timed_out && self.processes.is_empty() && !self.partial
+    /// Warn once for an empty result unless a stage already explained the gap.
+    fn check_warning(&self) -> Option<&'static str> {
+        if self.partial || !self.processes.is_empty() {
+            return None;
+        }
+        match (self.timed_out, self.skipped_blocked) {
+            (true, true) => Some(
+                "Some checks timed out or were skipped because earlier queries are still blocked.",
+            ),
+            (false, true) => {
+                Some("Some checks were skipped because earlier queries are still blocked.")
+            }
+            (true, false) => Some("Some checks timed out."),
+            (false, false) => None,
+        }
     }
 
     /// Resolves each path once and stops the scan timer before sorting by PID.
@@ -224,7 +238,7 @@ impl ScanResult {
     /// Prints the initial scan without changing the handles retained for confirmation.
     fn print_results(&self, start: Instant) {
         if self.processes.is_empty() {
-            if !self.partial && !self.timed_out {
+            if !self.partial && self.check_warning().is_none() {
                 eprintln!("No locker found");
             }
             return;
@@ -269,6 +283,7 @@ fn scan_target(
     let crate::Discovery {
         matches,
         timeouts,
+        skipped_blocked_handles,
         unverified,
         interrupted,
         host_handles_skipped,
@@ -305,14 +320,13 @@ fn scan_target(
     let result = ScanResult {
         target,
         timed_out,
+        skipped_blocked: skipped_blocked_handles > 0,
         unverified,
         processes: matches,
         partial,
     };
-    if result.should_warn_timeout() {
-        eprintln!(
-            "Warning: {stage}: Some checks timed out. A process may still be using this path."
-        );
+    if let Some(reason) = result.check_warning() {
+        eprintln!("Warning: {stage}: {reason} A process may still be using this path.");
     }
     Ok(result)
 }
@@ -336,7 +350,7 @@ mod tests {
         let result = scan_target(&cli, &mut handle_ext::Budget::default(), "scan").unwrap();
         assert!(result.processes.contains_key(&std::process::id()));
         assert_eq!(scan_status(result.partial), ExitCode::from(2));
-        assert!(!result.should_warn_timeout());
+        assert!(result.check_warning().is_none());
 
         let kill = Cli { kill: true, ..cli };
         let confirmation =
@@ -363,6 +377,7 @@ mod tests {
             target: path_ext::Target::open(&path).unwrap(),
             processes: HashMap::from([(42, Rc::clone(&limited)), (7, readable)]),
             timed_out: false,
+            skipped_blocked: false,
             unverified: false,
             partial: false,
         };
@@ -446,20 +461,31 @@ mod tests {
 }
 
 #[test]
-fn individual_timeouts_only_warn_for_empty_completed_scans() {
+fn individual_gaps_only_warn_for_empty_completed_scans() {
     let path = std::env::current_exe().unwrap();
     let mut scan = ScanResult {
         target: path_ext::Target::open(path).unwrap(),
         timed_out: false,
+        skipped_blocked: false,
         partial: false,
         unverified: false,
         processes: HashMap::new(),
     };
-    assert!(!scan.should_warn_timeout());
+    assert!(scan.check_warning().is_none());
+    scan.skipped_blocked = true;
+    assert!(scan.check_warning().unwrap().contains("skipped"));
+    assert_eq!(scan_status(scan.partial), ExitCode::SUCCESS);
+    scan.skipped_blocked = false;
     scan.timed_out = true;
-    assert!(scan.should_warn_timeout());
+    assert_eq!(scan.check_warning(), Some("Some checks timed out."));
+    scan.skipped_blocked = true;
+    assert!(
+        scan.check_warning()
+            .unwrap()
+            .contains("timed out or were skipped")
+    );
     scan.partial = true;
-    assert!(!scan.should_warn_timeout());
+    assert!(scan.check_warning().is_none());
 
     scan.partial = false;
     let pid = std::process::id();
@@ -470,5 +496,5 @@ fn individual_timeouts_only_warn_for_empty_completed_scans() {
     )
     .unwrap();
     scan.processes.insert(pid, Rc::new(process));
-    assert!(!scan.should_warn_timeout());
+    assert!(scan.check_warning().is_none());
 }

@@ -58,7 +58,10 @@ fn simultaneous_scans_distinguish_the_callers_file_from_internal_handles() -> an
                 if let Some(owner) = owner {
                     assert_eq!(owner.name(), std::env::current_exe().unwrap().file_name());
                 }
-                assert_eq!(report.has_warnings(), report.timeouts > 0);
+                assert_eq!(
+                    report.has_warnings(),
+                    report.timeouts > 0 || report.skipped_blocked_handles > 0
+                );
                 assert!(
                     report
                         .processes

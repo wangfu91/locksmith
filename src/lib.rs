@@ -104,16 +104,20 @@ pub struct ScanReport {
     pub incomplete: bool,
     /// Individual stalled queries, including supplemental PID lookup.
     pub timeouts: usize,
+    /// Handle checks skipped because a previous query for the same object
+    /// was still pending. Multiple aliases may count separately. These skips
+    /// do not consume the timeout budget or by themselves set `incomplete`.
+    pub skipped_blocked_handles: usize,
     /// Host handles were skipped in a pass because scanner-owned handles
     /// could not be isolated. Loaded modules are checked independently.
     pub host_handles_skipped: bool,
 }
 
 impl ScanReport {
-    /// Whether a stage was incomplete or a query timed out. A clean report
+    /// Whether a stage was incomplete or a check timed out or was skipped. A clean report
     /// can still miss protected processes or files opened after the snapshot.
     pub fn has_warnings(&self) -> bool {
-        self.incomplete || self.timeouts > 0
+        self.incomplete || self.timeouts > 0 || self.skipped_blocked_handles > 0
     }
 }
 
@@ -121,7 +125,9 @@ impl ScanReport {
 /// Run this blocking operation off the UI thread. The per-query timeout is not
 /// a deadline for the whole scan. Protected processes may be inaccessible.
 ///
-/// A timed-out worker can retain a duplicate until Windows returns. When all
+/// A timed-out worker can retain a duplicate until Windows returns. Later
+/// scans may skip the same object and count the skipped checks in
+/// [`ScanReport::skipped_blocked_handles`]. When all
 /// worker slots are busy, the report is incomplete. Check
 /// [`ScanReport::has_warnings`] before interpreting an empty result.
 ///
@@ -149,6 +155,7 @@ pub fn scan(path: impl AsRef<Path>) -> Result<ScanReport, ScanError> {
 struct Discovery {
     matches: HashMap<u32, Rc<process_ext::Process>>,
     timeouts: usize,
+    skipped_blocked_handles: usize,
     unverified: bool,
     interrupted: bool,
     host_handles_skipped: bool,
@@ -185,6 +192,7 @@ impl Discovery {
         };
         Self {
             matches,
+            skipped_blocked_handles: scan.skipped_blocked_handles,
             timeouts: scan.timeouts + usize::from(scan.lookup_timeout),
             unverified: scan.unverified,
             interrupted: scan.interrupted,
@@ -222,6 +230,7 @@ impl Discovery {
         Ok(ScanReport {
             processes,
             timeouts: self.timeouts,
+            skipped_blocked_handles: self.skipped_blocked_handles,
             incomplete,
             host_handles_skipped: self.host_handles_skipped,
         })
@@ -299,6 +308,19 @@ mod tests {
             assert_eq!(report.processes.len(), 1);
             assert_eq!(report.processes[0].pid, pid);
         }
+    }
+
+    #[test]
+    fn repeated_blocked_checks_warn_without_charging_timeouts() {
+        let scan = handle_ext::HandleScan {
+            skipped_blocked_handles: 3,
+            ..Default::default()
+        };
+        let report = Discovery::merge(scan, Ok(vec![])).into_report().unwrap();
+        assert_eq!(report.skipped_blocked_handles, 3);
+        assert_eq!(report.timeouts, 0);
+        assert!(report.has_warnings());
+        assert!(!report.incomplete);
     }
 
     #[test]

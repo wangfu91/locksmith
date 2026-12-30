@@ -82,8 +82,10 @@ cargo run --no-default-features --example scan -- "C:\work\report.txt"
 | `ScanError::ScanFailed` | Both discovery stages failed. Inspect `handles` and `modules` separately. |
 | `Ok(report)` | Check `report.has_warnings()` before interpreting an empty list. A single failed stage preserves matches from the other stage. |
 
-`has_warnings()` covers incomplete scans and individual timeouts. A timeout
-can occur even when enumeration finishes. If `host_handles_skipped` is set,
+`has_warnings()` covers incomplete scans, timeouts and skipped blocked checks.
+`timeouts` counts new timeouts. `skipped_blocked_handles` counts checks skipped
+because a worker was still querying the same object. Several handles can
+refer to one object. Neither count alone sets `incomplete`. If `host_handles_skipped` is set,
 a PID lookup was active or the scanner could not get a stable snapshot
 after one retry.
 The process name borrows the file name from `image_path`, including the
@@ -96,7 +98,9 @@ can hide matches even when a scan finishes.
 
 Concurrent calls serialize within one library instance. Run scans off the UI
 thread. An individual timeout can leave a worker holding a duplicate handle
-until Windows returns. If all worker slots are occupied, handle scanning stops
+until Windows returns. If the scan worker holds the last slot, a read-only
+scan can retry an unstarted supplemental lookup after handle enumeration.
+If all worker slots are occupied when a scan needs a worker, handle scanning stops
 and the report is incomplete. See [worker lifetime](docs/architecture.md#embedded-scans)
 before polling from a long-running application.
 
@@ -124,13 +128,16 @@ Options:
 
 Locksmith lists the processes it can identify. It may miss processes that exit during the scan, cannot be accessed, or have pending I/O. A directory scan can miss a process whose only open handle is stalled on a child path.
 
-- If Locksmith finds a match, individual timeouts stay silent.
-- If no match is found and a check timed out, Locksmith warns that the path may still be in use.
+- If Locksmith finds a match, individual timeouts and skipped blocked checks stay silent.
+- If no match is found and a check timed out or was skipped due to a pending query, Locksmith warns that the path may still be in use.
 - If scanning stops early or a scan method fails, Locksmith warns even when it found matches. Warnings go to stderr.
 
 ### Using `--kill`
 
-Locksmith scans again after you confirm. It only terminates processes from the original list that still match. It checks the process and target identities and requires exact path casing. If confirmation cannot complete, it cancels termination. A process can still release a file between the last check and termination.
+Locksmith scans again after you confirm. It only terminates processes from the original list that still match. It checks the process and target identities and requires exact path casing. A skipped handle provides no evidence for termination. If an original candidate
+cannot be confirmed, it is left running and the command reports a failure
+(exit code `1`). Other verified candidates remain eligible. An incomplete
+confirmation scan cancels all termination (exit code `2`). A process can still release a file between the last check and termination.
 
 Ordinary scans work on NTFS, ReFS, FAT32 and exFAT. Termination requires a reliable 128-bit file ID. If unavailable, as on many FAT32 and exFAT volumes, `--kill` exits before prompting.
 
@@ -138,7 +145,7 @@ Ordinary scans work on NTFS, ReFS, FAT32 and exFAT. Termination requires a relia
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Scan completed, even if you cancelled termination. Individual timeouts may have occurred. |
+| `0` | Scan completed, even if you cancelled termination. Individual checks may have timed out or been skipped. |
 | `1` | Operation failed. |
 | `2` | Scan incomplete, candidate identity unverifiable, or invalid arguments. Cancelling termination after an incomplete scan still returns `2`. |
 

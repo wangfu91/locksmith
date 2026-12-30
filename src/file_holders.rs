@@ -30,13 +30,14 @@ use windows::{
     core::Owned,
 };
 
-/// Supplemental read-only matches. An empty result can mean the file system
-/// does not support the query.
-#[derive(Default)]
-pub struct Lookup {
-    pub processes: Vec<Process>,
-    /// Only a missed deadline consumes the caller's timeout budget.
-    pub stalled: bool,
+/// Outcome of a read-only supplemental lookup. Only a full pool permits deferral.
+pub enum Lookup {
+    /// No worker slot was available. No native query ran.
+    NoSlot,
+    /// The worker missed its deadline and may still hold its slot.
+    TimedOut,
+    /// Verified matches, possibly empty if the query failed or was unsupported.
+    Finished(Vec<Process>),
 }
 
 /// Validates the reply size and collects distinct PIDs above 4, excluding this process.
@@ -135,14 +136,14 @@ fn open_matching(path: &Path, id: &Identity, name: &Path, deadline: Instant) -> 
 // Opening processes, validating liveness and re-opening the path all
 // run under one deadline. Only owned handles cross the channel.
 /// Limits how long the caller waits without cancelling a late worker.
-/// Failure to start the worker yields an empty lookup without a stall.
+/// Report slot exhaustion separately from terminal startup failures.
 fn bounded(
     deadline: Instant,
     job: impl FnOnce() -> Option<Vec<(u32, OwnedHandle)>> + Send + 'static,
 ) -> Lookup {
     let (send, recv) = mpsc::channel();
 
-    if crate::workers::spawn_lookup(move || {
+    if let Err(error) = crate::workers::spawn_lookup(move || {
         let result = job();
         // Classify by completion time even if the receiver has not timed out yet.
         let _ = send.send(if Instant::now() < deadline {
@@ -150,10 +151,11 @@ fn bounded(
         } else {
             Reply::Expired
         });
-    })
-    .is_err()
-    {
-        return Lookup::default();
+    }) {
+        return match error.kind() {
+            std::io::ErrorKind::WouldBlock => Lookup::NoSlot,
+            _ => Lookup::Finished(Vec::new()),
+        };
     }
     receive(&recv, deadline)
 }
@@ -169,18 +171,14 @@ enum Reply {
 /// Waits for the remaining time and counts only a timeout or an expired reply as a stall.
 fn receive(recv: &mpsc::Receiver<Reply>, deadline: Instant) -> Lookup {
     match recv.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Reply::Completed(Some(items))) => Lookup {
-            processes: items
+        Ok(Reply::Completed(Some(items))) => Lookup::Finished(
+            items
                 .into_iter()
                 .map(|(pid, h)| Process::from_read_only(pid, h))
                 .collect(),
-            stalled: false,
-        },
-        Ok(Reply::Expired) | Err(mpsc::RecvTimeoutError::Timeout) => Lookup {
-            stalled: true,
-            ..Default::default()
-        },
-        _ => Lookup::default(),
+        ),
+        Ok(Reply::Expired) | Err(mpsc::RecvTimeoutError::Timeout) => Lookup::TimedOut,
+        _ => Lookup::Finished(Vec::new()),
     }
 }
 
@@ -219,7 +217,7 @@ pub fn lookup(target: &Target, timeout: Duration) -> Lookup {
     // independent duplicate crosses the worker boundary.
     let source_handle = unsafe { BorrowedHandle::borrow_raw(target.handle().0) };
     let Ok(duplicate) = source_handle.try_clone_to_owned() else {
-        return Lookup::default();
+        return Lookup::Finished(Vec::new());
     };
     let requested_path = target.requested_path.clone();
     let nt_path = target.nt_path.clone();
@@ -432,20 +430,23 @@ mod deadline_tests {
     fn worker_expiry_is_counted_even_when_reply_is_already_queued() {
         let (tx, rx) = mpsc::channel();
         tx.send(Reply::Expired).unwrap();
-        assert!(receive(&rx, Instant::now() + Duration::from_secs(1)).stalled);
+        assert!(matches!(
+            receive(&rx, Instant::now() + Duration::from_secs(1)),
+            Lookup::TimedOut
+        ));
     }
 
     #[test]
     fn unavailable_lookup_and_stall_are_distinct() {
         let _guard = crate::workers::isolate_workers();
         let failed = bounded(Instant::now() + Duration::from_secs(5), || None);
-        assert!(!failed.stalled && failed.processes.is_empty());
+        assert!(matches!(failed, Lookup::Finished(items) if items.is_empty()));
         let (resume, wait) = mpsc::channel::<()>();
         let blocked = bounded(Instant::now(), move || {
             let _ = wait.recv();
             None
         });
-        assert!(blocked.stalled && blocked.processes.is_empty());
+        assert!(matches!(blocked, Lookup::TimedOut));
         drop(resume);
     }
 }

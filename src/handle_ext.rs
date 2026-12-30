@@ -1,9 +1,12 @@
+mod stalled_queries;
+
+use stalled_queries::{STALLED, StalledQuery};
 use std::{collections::HashMap, ffi::c_void, path::PathBuf, rc::Rc};
 
 use anyhow::{anyhow, ensure};
 use std::{
     collections::{HashSet, VecDeque},
-    os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
@@ -13,7 +16,7 @@ use windows::{
         System::SystemInformation::SYSTEM_INFORMATION_CLASS,
     },
     Win32::{
-        Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_TIMEOUT},
+        Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_FAILED, WAIT_TIMEOUT},
         Storage::FileSystem::{FILE_TYPE_DISK, GetFileType},
         System::{
             Threading::{
@@ -28,6 +31,7 @@ use windows::{
 
 use crate::string_ext;
 use crate::{
+    file_holders::Lookup,
     nt_ext,
     path_ext::{Matcher, ScanMode, Target},
     process_ext::Process,
@@ -41,6 +45,8 @@ pub struct HandleScan {
     /// Counts stalled handle queries only. The optional PID lookup is tracked separately.
     pub timeouts: usize,
     pub lookup_timeout: bool,
+    /// Known pending object checks omitted across both passes.
+    pub skipped_blocked_handles: usize,
     pub interrupted: bool,
     /// Host handles were needed but worker duplicates could not be excluded reliably.
     pub host_handles_skipped: bool,
@@ -59,6 +65,7 @@ impl HandleScan {
         cache: &ProcessCache,
     ) {
         self.unverified |= outcome.unverified;
+        self.skipped_blocked_handles += outcome.skipped_blocked_handles;
         deferred.extend(outcome.deferred.drain(..));
         for pid in outcome.results.drain(..) {
             let process = cache
@@ -80,27 +87,81 @@ impl HandleScan {
         self
     }
 
-    /// Charges the shared budget and tries one supplemental lookup on the first eligible stall.
-    fn record_stall(&mut self, target: &Target, budget: &mut Budget) {
+    /// Charges only actual stalls. Skipping a known object costs no budget.
+    fn record_stall(&mut self, budget: &mut Budget) {
         self.timeouts += 1;
         budget.charge();
-        if self.timeouts == 1
-            && target.scan_mode().allows_supplemental_lookup()
-            && !budget.exhausted()
-            && target.single_link
-        {
-            let supplemental = crate::file_holders::lookup(target, TIMEOUT);
-            // A stalled native query consumes one slot in the same budget.
-            if supplemental.stalled {
+    }
+}
+
+/// Tracks the single supplemental query allowed across both handle passes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LookupPlan {
+    /// The first stall or skipped object can trigger a lookup.
+    Ready,
+    /// No slot was available. Retry once after releasing the idle worker.
+    Deferred,
+    /// No further lookup is allowed, including after a timeout or failure.
+    Done,
+}
+
+impl LookupPlan {
+    /// Never use PID-only evidence for termination or ambiguous hard links.
+    fn for_target(target: &Target) -> Self {
+        if target.scan_mode().allows_supplemental_lookup() && target.single_link {
+            Self::Ready
+        } else {
+            Self::Done
+        }
+    }
+
+    /// Only a reservation failure can defer a query. A timeout consumes one
+    /// stall from the same budget, including after the last handle batch.
+    fn attempt(
+        &mut self,
+        scan: &mut HandleScan,
+        budget: &mut Budget,
+        lookup: impl FnOnce() -> Lookup,
+    ) {
+        if *self == Self::Done || budget.exhausted() {
+            return;
+        }
+        let previous = std::mem::replace(self, Self::Done);
+        match lookup() {
+            Lookup::NoSlot if previous == Self::Ready => *self = Self::Deferred,
+            Lookup::NoSlot => {}
+            Lookup::TimedOut => {
                 budget.charge();
-                self.lookup_timeout = true;
+                scan.lookup_timeout = true;
+                scan.interrupted |= budget.exhausted();
             }
-            for process in supplemental.processes {
-                self.processes
-                    .entry(process.pid)
-                    .or_insert_with(|| Rc::new(process));
+            Lookup::Finished(processes) => {
+                for process in processes {
+                    scan.processes
+                        .entry(process.pid)
+                        .or_insert_with(|| Rc::new(process));
+                }
             }
         }
+    }
+
+    /// An idle worker may own the last permit. Disconnect it after both
+    /// passes, then give an unstarted lookup one final chance to run.
+    fn finish(
+        mut self,
+        worker: Option<Worker>,
+        scan: &mut HandleScan,
+        budget: &mut Budget,
+        lookup: impl FnOnce() -> Lookup,
+    ) {
+        if self != Self::Deferred || scan.interrupted || budget.exhausted() {
+            return;
+        }
+        if let Some(worker) = worker {
+            drop(worker);
+            crate::workers::wait_for_free_slot();
+        }
+        self.attempt(scan, budget, lookup);
     }
 }
 
@@ -196,6 +257,8 @@ pub fn enum_handles(target: &Target, budget: &mut Budget) -> HandleScan {
     let target_value = target.handle().0 as usize;
     let mut cache = ProcessCache::new();
     let mut worker = None;
+    let mut plan = LookupPlan::for_target(target);
+    let lookup = || crate::file_holders::lookup(target, TIMEOUT);
     let mut scan = HandleScan::default();
     // These keys only filter a fresh snapshot. Duplicate from the retained
     // process and check the current object, even when a slot was reused.
@@ -252,13 +315,18 @@ pub fn enum_handles(target: &Target, budget: &mut Budget) -> HandleScan {
                 BatchStatus::Completed => {}
                 BatchStatus::Stalled => {
                     worker = None;
-                    scan.record_stall(target, budget);
-                    if budget.exhausted() {
-                        scan.interrupted = true;
-                        return scan;
-                    }
+                    scan.record_stall(budget);
                 }
                 BatchStatus::Failed => {
+                    scan.interrupted = true;
+                    return scan;
+                }
+            }
+            if outcome.status == BatchStatus::Stalled || outcome.skipped_blocked_handles > 0 {
+                if plan == LookupPlan::Ready {
+                    plan.attempt(&mut scan, budget, lookup);
+                }
+                if budget.exhausted() {
                     scan.interrupted = true;
                     return scan;
                 }
@@ -266,6 +334,7 @@ pub fn enum_handles(target: &Target, budget: &mut Budget) -> HandleScan {
             batcher.reclaimed = outcome.pending;
         }
     }
+    plan.finish(worker, &mut scan, budget, lookup);
     scan
 }
 
@@ -350,14 +419,21 @@ impl HandleBatcher {
     }
 }
 
+/// Tracks the deadline and identity of the same operation under the batch lock.
+struct InFlightQuery {
+    started_at: Instant,
+    query: StalledQuery,
+}
+
 /// Progress shared with the worker. On timeout the scanner recovers completed
 /// results and pending handles while the worker keeps the in-flight handle.
 #[derive(Default)]
 struct Batch {
+    skipped_blocked_handles: usize,
     pending: Pending,
     probe: bool,
     deferred: Vec<HandleSlot>,
-    current: Option<(u32, Instant)>,
+    current: Option<InFlightQuery>,
     results: Vec<u32>,
     unverified: bool,
 }
@@ -366,6 +442,7 @@ impl Batch {
     /// Moves completed and unstarted work to the scanner. The worker owns any in-flight handle.
     fn into_outcome(self, status: BatchStatus) -> BatchOutcome {
         BatchOutcome {
+            skipped_blocked_handles: self.skipped_blocked_handles,
             status,
             pending: self.pending,
             deferred: self.deferred,
@@ -388,6 +465,7 @@ enum BatchStatus {
 
 /// Work recovered by the scanner, isolated from any late worker updates.
 struct BatchOutcome {
+    skipped_blocked_handles: usize,
     status: BatchStatus,
     pending: Pending,
     deferred: Vec<HandleSlot>,
@@ -421,25 +499,31 @@ impl Worker {
         let (tx, done) = mpsc::channel();
         crate::workers::spawn(move |permit| {
             for job in rx {
+                let stalled = STALLED.snapshot();
                 let mut batch = job.lock().unwrap();
                 while let Some((slot @ (pid, _), handle)) = batch.pending.pop_front() {
                     // Closing a skipped duplicate also happens outside the lock.
+                    let handle = Arc::new(handle);
                     permit.set_current(Some(&handle));
-                    batch.current = Some((pid, Instant::now()));
+                    batch.current = Some(InFlightQuery {
+                        started_at: Instant::now(),
+                        query: StalledQuery::new(slot, &handle),
+                    });
                     let skip = batch.results.contains(&pid);
                     let probe = batch.probe;
                     drop(batch);
                     let result = if skip {
-                        drop(handle);
                         Ok(Query::Skip)
                     } else {
-                        query(handle, known_file_type, probe, &matcher)
+                        query(slot, &handle, &stalled, known_file_type, probe, &matcher)
                     };
+                    drop(handle);
                     permit.set_current(None);
                     batch = job.lock().unwrap();
                     match result {
                         Ok(Query::Match) => batch.results.push(pid),
                         Ok(Query::Unverified) => batch.unverified = true,
+                        Ok(Query::Blocked) => batch.skipped_blocked_handles += 1,
                         Ok(Query::Defer) => batch.deferred.push(slot),
                         _ => {}
                     }
@@ -480,16 +564,17 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             let mut batch = job.lock().unwrap();
-            if let Some((_, start)) = batch.current {
-                wait = TIMEOUT.saturating_sub(start.elapsed());
+            if let Some(current) = &batch.current {
+                wait = TIMEOUT.saturating_sub(current.started_at.elapsed());
                 if !wait.is_zero() {
                     continue;
                 }
             }
             // A late reply can only update the empty batch left with the worker.
-            let retired = std::mem::take(&mut *batch);
+            let mut retired = std::mem::take(&mut *batch);
             drop(batch);
-            let status = if retired.current.is_some() {
+            let status = if let Some(current) = retired.current.take() {
+                STALLED.register(current.query);
                 BatchStatus::Stalled
             } else if !retired.pending.is_empty() {
                 BatchStatus::Failed
@@ -544,36 +629,64 @@ fn duplicate_handle(value: usize, process: &Process) -> windows::core::Result<Ow
 }
 
 enum Query {
+    /// An earlier worker is still querying the same kernel object.
+    Blocked,
     Match,
     Unverified,
     Defer,
     Skip,
 }
+
+/// Checks the original slot first. Other slots may alias a pending disk
+/// object, including when Windows reused a previously blocked slot.
 fn query(
-    handle: OwnedHandle,
+    slot: HandleSlot,
+    handle: &OwnedHandle,
+    stalled: &[StalledQuery],
     known_file_type: bool,
     probe: bool,
     matcher: &Matcher,
 ) -> anyhow::Result<Query> {
-    // SAFETY: transfer the sole owner to the windows crate for the query.
-    let duplicate = unsafe { Owned::new(HANDLE(handle.into_raw_handle())) };
-    if unsafe { GetFileType(*duplicate) } != FILE_TYPE_DISK {
+    if stalled
+        .iter()
+        .any(|q| q.source == slot && q.matches(handle))
+    {
+        return Ok(Query::Blocked);
+    }
+    let raw = HANDLE(handle.as_raw_handle());
+    // SAFETY: the worker owns the duplicate throughout this query.
+    if unsafe { GetFileType(raw) } != FILE_TYPE_DISK {
         return Ok(Query::Skip);
     }
-    if !known_file_type && !is_handle_type_file(&duplicate)? {
+
+    // A failed wait (e.g. no SYNCHRONIZE access) cannot rule out an alias.
+    // Without a file type index compare before the native object type query.
+    let check_aliases = stalled.iter().any(|q| q.source != slot);
+    let wait = if probe || (check_aliases && known_file_type) {
+        // SAFETY: the borrowed duplicate stays open for this nonblocking wait.
+        Some(unsafe { WaitForSingleObject(raw, 0) })
+    } else {
+        None
+    };
+    if check_aliases
+        && (!known_file_type || matches!(wait, Some(WAIT_TIMEOUT | WAIT_FAILED)))
+        && stalled
+            .iter()
+            .any(|q| q.source != slot && q.matches(handle))
+    {
+        return Ok(Query::Blocked);
+    }
+    if !known_file_type && !is_handle_type_file(handle.as_handle())? {
         return Ok(Query::Skip);
     }
-    // A nonsignaled disk handle may have pending I/O. This is only an
-    // ordering hint: retry it without probing on the second pass. A failed
-    // wait (e.g. no SYNCHRONIZE access) falls through to the normal query.
-    if probe && unsafe { WaitForSingleObject(*duplicate, 0) } == WAIT_TIMEOUT {
+    if probe && wait == Some(WAIT_TIMEOUT) {
         return Ok(Query::Defer);
     }
-    let path = handle_to_nt_path(&duplicate)?;
+    let path = borrowed_nt_path(handle.as_handle())?;
     if !matcher.matches(path) {
         return Ok(Query::Skip);
     }
-    Ok(match matcher.accepts_handle(*duplicate) {
+    Ok(match matcher.accepts_handle(raw) {
         Ok(true) => Query::Match,
         Ok(false) => Query::Skip,
         Err(_) => Query::Unverified,
@@ -596,7 +709,7 @@ fn is_file_candidate(entry: SystemHandleTableEntryInfoEx, file_type: Option<u16>
 }
 
 /// Checks whether Windows reports the handle's object type as File.
-fn is_handle_type_file(handle: &Owned<HANDLE>) -> anyhow::Result<bool> {
+fn is_handle_type_file(handle: BorrowedHandle<'_>) -> anyhow::Result<bool> {
     let buffer = nt_ext::nt_query_object_loop(handle, ObjectTypeInformation)?;
     let type_name = parse_object_type(&buffer)?;
     Ok(type_name == "File")
@@ -620,6 +733,12 @@ fn parse_object_type(buffer: &[u8]) -> anyhow::Result<std::ffi::OsString> {
 
 /// Returns the native NT path associated with the handle.
 pub fn handle_to_nt_path(handle: &Owned<HANDLE>) -> anyhow::Result<PathBuf> {
+    // SAFETY: the Windows owner outlives this borrow and retains ownership.
+    borrowed_nt_path(unsafe { BorrowedHandle::borrow_raw(handle.0) })
+}
+
+/// Reads the object name without transferring ownership from the worker.
+fn borrowed_nt_path(handle: BorrowedHandle<'_>) -> anyhow::Result<PathBuf> {
     let object_name_information = OBJECT_INFORMATION_CLASS(1);
     let buffer = nt_ext::nt_query_object_loop(handle, object_name_information)?;
     parse_object_name(&buffer)
@@ -687,9 +806,10 @@ mod tests {
     fn object_queries_recognize_a_file_and_return_its_native_path() {
         let path = std::env::current_exe().unwrap();
         let file = std::fs::File::open(&path).unwrap();
+        assert!(is_handle_type_file(file.as_handle()).unwrap());
+        use std::os::windows::io::IntoRawHandle;
         // SAFETY: transfer the file's sole owned handle to the Windows wrapper.
         let handle = unsafe { Owned::new(HANDLE(file.into_raw_handle())) };
-        assert!(is_handle_type_file(&handle).unwrap());
         let nt_path = handle_to_nt_path(&handle).unwrap();
         assert_eq!(nt_path.file_name(), path.file_name());
     }
@@ -789,7 +909,7 @@ mod tests {
             results: vec![pid],
             deferred: vec![(pid, 2)],
             unverified: true,
-            current: Some((pid, Instant::now())),
+            skipped_blocked_handles: 2,
             ..Default::default()
         };
         let mut outcome = batch.into_outcome(BatchStatus::Failed);
@@ -801,6 +921,7 @@ mod tests {
             &cache,
         );
         assert!(scan.unverified);
+        assert_eq!(scan.skipped_blocked_handles, 2);
         assert!(Rc::ptr_eq(&scan.processes[&pid], &owner));
         assert_eq!(deferred, HashSet::from([(pid, 1), (pid, 2)]));
     }
@@ -914,7 +1035,11 @@ mod tests {
                 let (second, handle) = batch.pending.pop_front().unwrap();
                 batch.deferred.push((4, 1));
                 batch.unverified = true;
-                batch.current = Some((second.0, Instant::now()));
+                let handle = Arc::new(handle);
+                batch.current = Some(InFlightQuery {
+                    started_at: Instant::now(),
+                    query: StalledQuery::new(second, &handle),
+                });
                 handle
             };
             wait.recv().unwrap();
@@ -985,6 +1110,101 @@ mod tests {
         assert_eq!(batch.status, BatchStatus::Completed);
         assert!(batch.pending.is_empty());
         assert_eq!(batch.results, [7, 9]);
+    }
+
+    #[test]
+    fn termination_needs_positive_evidence_even_when_a_slot_is_reused() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut target = Target::open(file.path()).unwrap();
+        target.prepare_for_termination().unwrap();
+        let slot = (7, 1);
+        let old = Arc::new(OwnedHandle::from(file.reopen().unwrap()));
+        let stalled = [StalledQuery::new(slot, &old)];
+        let alias = old.try_clone().unwrap();
+        let reopened = OwnedHandle::from(file.reopen().unwrap());
+        let check = |source, handle, known| {
+            query(source, handle, &stalled, known, false, &target.matcher).unwrap()
+        };
+        assert!(matches!(check(slot, &alias, true), Query::Blocked));
+        assert!(matches!(check((8, 2), &alias, false), Query::Blocked));
+        assert!(matches!(check(slot, &reopened, true), Query::Match));
+        let mut scan = HandleScan {
+            skipped_blocked_handles: 1,
+            ..Default::default()
+        };
+        let mut budget = Budget::default();
+        LookupPlan::for_target(&target)
+            .attempt(&mut scan, &mut budget, || panic!("termination lookup"));
+        assert!(scan.processes.is_empty());
+        assert_eq!(budget.used, 0);
+        drop(old);
+        assert!(matches!(check(slot, &alias, true), Query::Match));
+    }
+
+    #[test]
+    fn only_a_full_pool_defers_lookup_and_only_once() {
+        for result in [Lookup::Finished(vec![]), Lookup::TimedOut, Lookup::NoSlot] {
+            let mut scan = HandleScan::default();
+            let mut budget = Budget::default();
+            let mut plan = LookupPlan::Ready;
+            let busy = matches!(result, Lookup::NoSlot);
+            let timed_out = matches!(result, Lookup::TimedOut);
+            plan.attempt(&mut scan, &mut budget, || result);
+            assert_eq!(plan == LookupPlan::Deferred, busy);
+            let mut retried = false;
+            plan.finish(None, &mut scan, &mut budget, || {
+                retried = true;
+                Lookup::NoSlot
+            });
+            assert_eq!(retried, busy);
+            assert_eq!(budget.used, usize::from(timed_out));
+            assert_eq!(scan.lookup_timeout, timed_out);
+        }
+    }
+
+    #[test]
+    fn late_lookup_respects_remaining_budget_and_interruption() {
+        let mut scan = HandleScan::default();
+        let mut budget = Budget {
+            used: SCAN_LIMIT - 1,
+        };
+        LookupPlan::Deferred.finish(None, &mut scan, &mut budget, || Lookup::TimedOut);
+        assert!(scan.lookup_timeout && scan.interrupted && budget.exhausted());
+        LookupPlan::Deferred.finish(None, &mut scan, &mut Budget::default(), || {
+            panic!("interrupted")
+        });
+        LookupPlan::Deferred.finish(None, &mut HandleScan::default(), &mut budget, || {
+            panic!("exhausted")
+        });
+    }
+
+    #[test]
+    fn deferred_lookup_reuses_the_last_idle_worker_slot() {
+        let _guard = crate::workers::isolate_workers();
+        let _occupied = crate::workers::hold_scan_slots(SCAN_LIMIT - 1);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let target = Target::open(file.path()).unwrap();
+        let worker = Worker::start(true, target.matcher.clone()).unwrap();
+        assert_eq!(
+            worker.run(one_pending_handle(), false).status,
+            BatchStatus::Completed
+        );
+        let mut scan = HandleScan::default();
+        let mut budget = Budget::default();
+        let mut plan = LookupPlan::for_target(&target);
+        plan.attempt(&mut scan, &mut budget, || {
+            crate::file_holders::lookup(&target, TIMEOUT)
+        });
+        assert_eq!(plan, LookupPlan::Deferred);
+        assert_eq!(budget.used, 0);
+        let mut started = false;
+        plan.finish(Some(worker), &mut scan, &mut budget, || {
+            let result = crate::file_holders::lookup(&target, TIMEOUT);
+            started = !matches!(result, Lookup::NoSlot);
+            result
+        });
+        assert!(started);
+        assert!(!scan.interrupted);
     }
 
     #[test]
@@ -1082,7 +1302,11 @@ mod tests {
         let outcome = Worker::wait_for_batch(&job, |wait| {
             let mut batch = job.try_lock().unwrap();
             if events.len() == 2 {
-                batch.current = Some((7, Instant::now() - TIMEOUT / 4));
+                let file = Arc::new(OwnedHandle::from(tempfile::tempfile().unwrap()));
+                batch.current = Some(InFlightQuery {
+                    started_at: Instant::now() - TIMEOUT / 4,
+                    query: StalledQuery::new((7, 0), &file),
+                });
             } else {
                 assert!(!wait.is_zero() && wait <= TIMEOUT * 3 / 4);
                 batch.current = None;

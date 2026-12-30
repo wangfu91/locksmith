@@ -1,4 +1,5 @@
 use anyhow::{Result, bail, ensure};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use windows::{
     Wdk::{
         Foundation::{NtQueryObject, OBJECT_INFORMATION_CLASS},
@@ -62,14 +63,14 @@ pub fn nt_query_information_loop(class: SYSTEM_INFORMATION_CLASS) -> Result<Vec<
 }
 
 pub fn nt_query_object_loop(
-    handle: &Owned<HANDLE>,
+    handle: BorrowedHandle<'_>,
     class: OBJECT_INFORMATION_CLASS,
 ) -> Result<Vec<u8>> {
     query_buffer(512, 1024 * 1024, |buffer, needed| {
         // SAFETY: the borrowed handle, writable slice and length pointer are live.
         unsafe {
             NtQueryObject(
-                Some(**handle),
+                Some(HANDLE(handle.as_raw_handle())),
                 class,
                 Some(buffer.as_mut_ptr().cast()),
                 buffer.len() as u32,
