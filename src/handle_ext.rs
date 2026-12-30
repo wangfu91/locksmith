@@ -156,17 +156,27 @@ struct FileSnapshot {
     known_file_type: bool,
 }
 
-/// Identify the file type from our live target before filtering our own PID.
-/// Even a worker duplicate pinned by another thread is internal to the CLI.
+/// Read one system handle table and collect candidates for this scan pass.
 fn file_snapshot(target_value: usize) -> anyhow::Result<FileSnapshot> {
     const SYSTEM_EXTENDED_HANDLE_INFORMATION: SYSTEM_INFORMATION_CLASS =
         SYSTEM_INFORMATION_CLASS(64);
     let buffer = nt_ext::nt_query_information_loop(SYSTEM_EXTENDED_HANDLE_INFORMATION)?;
-    let scanner = std::process::id() as usize;
-    let file_type = file_object_type(handle_entries(&buffer)?, scanner, target_value);
+    let entries = handle_entries(&buffer)?;
+    collect_file_candidates(entries, std::process::id() as usize, target_value)
+}
+
+/// Identify the File type from the scanner's target before excluding all its handles.
+/// If the sample is missing or its type index is zero, keep all external candidates
+/// so workers can check their types individually.
+fn collect_file_candidates(
+    entries: impl Iterator<Item = SystemHandleTableEntryInfoEx> + Clone,
+    scanner_pid: usize,
+    target_value: usize,
+) -> anyhow::Result<FileSnapshot> {
+    let file_type = file_object_type(entries.clone(), scanner_pid, target_value);
     let mut slots = Vec::new();
-    for entry in handle_entries(&buffer)? {
-        if entry.unique_process_id == scanner || !is_file_candidate(entry, file_type) {
+    for entry in entries {
+        if entry.unique_process_id == scanner_pid || !is_file_candidate(entry, file_type) {
             continue;
         }
         if let Ok(pid) = u32::try_from(entry.unique_process_id) {
@@ -674,7 +684,7 @@ fn parse_object_name(buffer: &[u8]) -> anyhow::Result<PathBuf> {
 /// Validate the complete fixed-size table once, then iterate bounded chunks.
 fn handle_entries(
     buffer: &[u8],
-) -> anyhow::Result<impl Iterator<Item = SystemHandleTableEntryInfoEx> + '_> {
+) -> anyhow::Result<impl Iterator<Item = SystemHandleTableEntryInfoEx> + Clone + '_> {
     const WORD: usize = std::mem::size_of::<usize>();
     const ENTRY: usize = std::mem::size_of::<SystemHandleTableEntryInfoEx>();
     let header = buffer
@@ -1186,8 +1196,46 @@ mod tests {
         assert!(is_file_candidate(other, None));
     }
 
+    fn handle_entry(pid: usize, handle: usize, type_index: u16) -> SystemHandleTableEntryInfoEx {
+        SystemHandleTableEntryInfoEx {
+            unique_process_id: pid,
+            handle_value: handle,
+            object_type_index: type_index,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn file_snapshot_uses_the_target_as_a_sample_but_excludes_all_scanner_handles() {
+    fn candidates_use_the_scanners_target_before_excluding_its_handles() {
+        let entries = [
+            handle_entry(2000, 50, 73),
+            handle_entry(3000, 42, 8), // Same handle value in another process.
+            handle_entry(1000, 43, 8),
+            handle_entry(1000, 42, 73), // Target sample.
+            handle_entry(1000, 44, 73),
+            handle_entry(4000, 70, 73),
+        ];
+        let snapshot = collect_file_candidates(entries.into_iter(), 1000, 42).unwrap();
+        assert!(snapshot.known_file_type);
+        assert_eq!(snapshot.slots, [(2000, 50), (4000, 70)]);
+    }
+
+    #[test]
+    fn missing_or_zero_sample_keeps_all_external_candidates() {
+        for sample in [handle_entry(1000, 43, 73), handle_entry(1000, 42, 0)] {
+            let entries = [
+                sample,
+                handle_entry(2000, 50, 73),
+                handle_entry(3000, 42, 8),
+            ];
+            let snapshot = collect_file_candidates(entries.into_iter(), 1000, 42).unwrap();
+            assert!(!snapshot.known_file_type);
+            assert_eq!(snapshot.slots, [(2000, 50), (3000, 42)]);
+        }
+    }
+
+    #[test]
+    fn live_file_snapshot_excludes_all_scanner_handles() {
         let held = tempfile::NamedTempFile::new().unwrap();
         let target = Target::open(held.path()).unwrap();
         let snapshot = file_snapshot(target.handle().0 as usize).unwrap();
