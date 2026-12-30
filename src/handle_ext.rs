@@ -1,6 +1,6 @@
 use std::{collections::HashMap, ffi::c_void, path::PathBuf, rc::Rc};
 
-use anyhow::anyhow;
+use anyhow::{anyhow, ensure};
 use std::{
     collections::{HashSet, VecDeque},
     os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle},
@@ -584,37 +584,51 @@ fn file_object_type(
 fn is_file_candidate(entry: SystemHandleTableEntryInfoEx, file_type: Option<u16>) -> bool {
     file_type.is_none_or(|index| entry.object_type_index == index)
 }
-fn is_handle_type_file(safe_file_handle: &Owned<HANDLE>) -> anyhow::Result<bool> {
-    let buffer = nt_ext::nt_query_object_loop(safe_file_handle, ObjectTypeInformation)?;
 
-    let object_type_info = unsafe {
-        if buffer.len() < std::mem::size_of::<PUBLIC_OBJECT_TYPE_INFORMATION>() {
-            return Err(anyhow!(
-                "Buffer too small for PUBLIC_OBJECT_TYPE_INFORMATION"
-            ));
-        }
-
-        std::ptr::read_unaligned(buffer.as_ptr() as *const PUBLIC_OBJECT_TYPE_INFORMATION)
-    };
-
-    let object_type_name = string_ext::extract_utf16(&buffer, object_type_info.TypeName)?;
-    Ok(object_type_name == "File")
+/// Checks whether Windows reports the handle's object type as File.
+fn is_handle_type_file(handle: &Owned<HANDLE>) -> anyhow::Result<bool> {
+    let buffer = nt_ext::nt_query_object_loop(handle, ObjectTypeInformation)?;
+    let type_name = parse_object_type(&buffer)?;
+    Ok(type_name == "File")
 }
 
-pub fn handle_to_nt_path(safe_file_handle: &Owned<HANDLE>) -> anyhow::Result<PathBuf> {
-    let object_name_information = OBJECT_INFORMATION_CLASS(1);
-    let buffer = nt_ext::nt_query_object_loop(safe_file_handle, object_name_information)?;
+/// Extracts the type name from an ObjectTypeInformation reply.
+fn parse_object_type(buffer: &[u8]) -> anyhow::Result<std::ffi::OsString> {
+    ensure!(
+        buffer.len() >= size_of::<PUBLIC_OBJECT_TYPE_INFORMATION>(),
+        "Buffer too small for PUBLIC_OBJECT_TYPE_INFORMATION"
+    );
 
-    let object_name_info = unsafe {
-        if buffer.len() < std::mem::size_of::<OBJECT_NAME_INFORMATION>() {
-            return Err(anyhow!("Buffer too small for OBJECT_NAME_INFORMATION"));
-        }
-
-        std::ptr::read_unaligned(buffer.as_ptr() as *const OBJECT_NAME_INFORMATION)
+    // SAFETY: the complete header fits and contains only integers and a raw
+    // pointer. The byte slice need not be aligned. extract_utf16 checks the
+    // string range without dereferencing the pointer.
+    let type_info = unsafe {
+        std::ptr::read_unaligned(buffer.as_ptr().cast::<PUBLIC_OBJECT_TYPE_INFORMATION>())
     };
+    string_ext::extract_utf16(buffer, type_info.TypeName)
+}
 
-    let object_name = string_ext::extract_utf16(&buffer, object_name_info.Name)?;
-    Ok(PathBuf::from(object_name))
+/// Returns the native NT path associated with the handle.
+pub fn handle_to_nt_path(handle: &Owned<HANDLE>) -> anyhow::Result<PathBuf> {
+    let object_name_information = OBJECT_INFORMATION_CLASS(1);
+    let buffer = nt_ext::nt_query_object_loop(handle, object_name_information)?;
+    parse_object_name(&buffer)
+}
+
+/// Extracts the native path from an ObjectNameInformation reply.
+fn parse_object_name(buffer: &[u8]) -> anyhow::Result<PathBuf> {
+    ensure!(
+        buffer.len() >= size_of::<OBJECT_NAME_INFORMATION>(),
+        "Buffer too small for OBJECT_NAME_INFORMATION"
+    );
+
+    // SAFETY: the complete UNICODE_STRING header fits even if unaligned.
+    // Its integer fields and raw pointer accept any bit pattern. extract_utf16
+    // checks the string range without dereferencing the pointer.
+    let name_info =
+        unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<OBJECT_NAME_INFORMATION>()) };
+    let name = string_ext::extract_utf16(buffer, name_info.Name)?;
+    Ok(PathBuf::from(name))
 }
 
 /// Validate the complete fixed-size table once, then iterate bounded chunks.
@@ -658,6 +672,40 @@ struct SystemHandleTableEntryInfoEx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_queries_recognize_a_file_and_return_its_native_path() {
+        let path = std::env::current_exe().unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        // SAFETY: transfer the file's sole owned handle to the Windows wrapper.
+        let handle = unsafe { Owned::new(HANDLE(file.into_raw_handle())) };
+        assert!(is_handle_type_file(&handle).unwrap());
+        let nt_path = handle_to_nt_path(&handle).unwrap();
+        assert_eq!(nt_path.file_name(), path.file_name());
+    }
+
+    #[test]
+    fn object_queries_reject_truncated_headers() {
+        let short_type = [0; size_of::<PUBLIC_OBJECT_TYPE_INFORMATION>() - 1];
+        let short_name = [0; size_of::<OBJECT_NAME_INFORMATION>() - 1];
+        assert_eq!(
+            parse_object_type(&short_type).unwrap_err().to_string(),
+            "Buffer too small for PUBLIC_OBJECT_TYPE_INFORMATION"
+        );
+        assert_eq!(
+            parse_object_name(&short_name).unwrap_err().to_string(),
+            "Buffer too small for OBJECT_NAME_INFORMATION"
+        );
+    }
+
+    #[test]
+    fn object_queries_accept_complete_unaligned_headers_with_empty_strings() {
+        let bytes = [0u8; size_of::<PUBLIC_OBJECT_TYPE_INFORMATION>() + 1];
+        let offset = usize::from(bytes.as_ptr().addr().is_multiple_of(2));
+        let buffer = &bytes[offset..];
+        assert!(parse_object_type(buffer).unwrap().is_empty());
+        assert!(parse_object_name(buffer).unwrap().as_os_str().is_empty());
+    }
 
     /// Builds an initial pass over a controlled snapshot with no worker exclusions.
     fn batcher(slots: Vec<Slot>) -> HandleBatcher {
