@@ -55,7 +55,7 @@ impl HandleScan {
     fn merge_batch(
         &mut self,
         outcome: &mut BatchOutcome,
-        deferred: &mut HashSet<Slot>,
+        deferred: &mut HashSet<HandleSlot>,
         cache: &ProcessCache,
     ) {
         self.unverified |= outcome.unverified;
@@ -129,7 +129,7 @@ enum Pass {
 
 /// Candidate slots and whether the snapshot identified the file object type.
 struct FileSnapshot {
-    slots: Vec<Slot>,
+    slots: Vec<HandleSlot>,
     known_type: bool,
 }
 
@@ -271,17 +271,18 @@ const BATCH_SIZE: usize = 64;
 pub(crate) const SCAN_LIMIT: usize = 16;
 /// Wait allowance for one in-flight handle or one complete PID lookup.
 const TIMEOUT: Duration = Duration::from_millis(200);
-/// A process ID and handle value from a snapshot, which may be reused.
-type Slot = (u32, usize);
-/// Duplicates waiting for a worker, in dispatch order.
-type Pending = VecDeque<(Slot, OwnedHandle)>;
+/// A slot in a process's handle table, identified by PID and handle value.
+/// The same slot may refer to a different object when reused.
+type HandleSlot = (u32, usize);
+/// Duplicated handles waiting for a worker, in dispatch order.
+type Pending = VecDeque<(HandleSlot, OwnedHandle)>;
 
 /// Retains the same source process across both passes. `None` caches a failed open.
 type ProcessCache = HashMap<u32, Option<Rc<Process>>>;
 
 /// Walks one snapshot, dispatching reclaimed duplicates before opening more handles.
 struct HandleBatcher {
-    entries: std::vec::IntoIter<Slot>,
+    entries: std::vec::IntoIter<HandleSlot>,
     pass: Pass,
     own_pid: u32,
     target_value: usize,
@@ -293,7 +294,12 @@ struct HandleBatcher {
 
 impl HandleBatcher {
     /// Skips internal handles, matched processes and slots not requested on the second pass.
-    fn should_exclude(&self, slot: Slot, scan: &HandleScan, deferred: &HashSet<Slot>) -> bool {
+    fn should_exclude(
+        &self,
+        slot: HandleSlot,
+        scan: &HandleScan,
+        deferred: &HashSet<HandleSlot>,
+    ) -> bool {
         let (pid, value) = slot;
         if pid == self.own_pid
             && (value == self.target_value
@@ -313,7 +319,7 @@ impl HandleBatcher {
     fn next_batch(
         &mut self,
         scan: &HandleScan,
-        deferred: &HashSet<Slot>,
+        deferred: &HashSet<HandleSlot>,
         cache: &mut ProcessCache,
     ) -> Option<Pending> {
         let mut pending = std::mem::take(&mut self.reclaimed);
@@ -346,7 +352,7 @@ impl HandleBatcher {
 struct Batch {
     pending: Pending,
     probe: bool,
-    deferred: Vec<Slot>,
+    deferred: Vec<HandleSlot>,
     current: Option<(u32, Instant)>,
     results: Vec<u32>,
     unverified: bool,
@@ -380,7 +386,7 @@ enum BatchStatus {
 struct BatchOutcome {
     status: BatchStatus,
     pending: Pending,
-    deferred: Vec<Slot>,
+    deferred: Vec<HandleSlot>,
     results: Vec<u32>,
     unverified: bool,
 }
@@ -708,7 +714,7 @@ mod tests {
     }
 
     /// Builds an initial pass over a controlled snapshot with no worker exclusions.
-    fn batcher(slots: Vec<Slot>) -> HandleBatcher {
+    fn batcher(slots: Vec<HandleSlot>) -> HandleBatcher {
         HandleBatcher {
             entries: slots.into_iter(),
             pass: Pass::Initial,
@@ -742,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn host_exclusions_and_deferred_slots_are_process_specific() {
+    fn host_exclusions_and_deferred_handle_slots_are_process_specific() {
         let mut batches = batcher(vec![]);
         let mut scan = HandleScan::default();
         let host = batches.own_pid;
