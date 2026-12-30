@@ -33,7 +33,9 @@ the scanner's executable in a separate process.
 
 Each invocation owns a single `ScanSession`. A confirmation scan reuses
 it. Excluding the entire scanner PID means there is no need to track
-individual internal handles as workers open and close them.
+individual internal handles as workers open and close them. See the
+[CLI-only measurements](benchmarks.md#cli-only-comparison) for a comparison
+with the earlier scan design.
 
 ## Why the scanner uses two passes
 
