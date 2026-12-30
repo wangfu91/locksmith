@@ -324,21 +324,53 @@ fn scan_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Child, Command, Stdio};
+
+    /// The child inherits the file as stderr and holds it until stdin closes.
+    fn spawn_file_holder(path: &std::path::Path) -> Child {
+        Command::new("cmd.exe")
+            .args(["/d", "/q"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::open(path).unwrap())
+            .spawn()
+            .unwrap()
+    }
 
     #[test]
     fn neither_scan_mode_reports_the_scanner_itself() {
         let path = std::env::current_exe().unwrap();
         let _held = std::fs::File::open(&path).unwrap();
-        for kill in [false, true] {
+        let mut holder = spawn_file_holder(&path);
+        let holder_pid = holder.id();
+        let scans = [false, true].map(|kill| {
             let cli = Cli {
                 path: path.clone(),
                 kill,
             };
-            let result =
-                scan_target(&cli, &mut handle_ext::ScanSession::default(), "scan").unwrap();
-            assert!(!result.processes.contains_key(&std::process::id()));
-            assert_eq!(scan_status(result.partial), ExitCode::SUCCESS);
+            scan_target(&cli, &mut handle_ext::ScanSession::default(), "scan")
+        });
+        holder.wait().unwrap();
+
+        // A partial scan can still distinguish the two holders of this image.
+        for scan in scans {
+            let result = scan.unwrap();
+            let mode = result.target.scan_mode();
+            assert!(
+                result.processes.contains_key(&holder_pid),
+                "{mode:?} missed the holder"
+            );
+            assert!(
+                !result.processes.contains_key(&std::process::id()),
+                "{mode:?} reported the scanner"
+            );
         }
+    }
+
+    #[test]
+    fn scan_status_reflects_completeness() {
+        assert_eq!(scan_status(false), ExitCode::SUCCESS);
+        assert_eq!(scan_status(true), ExitCode::from(2));
     }
 
     #[test]
@@ -371,16 +403,8 @@ mod tests {
 
     #[test]
     fn confirmation_keeps_matching_processes_without_querying_image_paths() {
-        use std::process::{Command, Stdio};
         let path = std::env::current_exe().unwrap();
-        // The child inherits an open handle to this executable and waits for input.
-        let mut child = Command::new("cmd.exe")
-            .args(["/d", "/q"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::open(&path).unwrap())
-            .spawn()
-            .unwrap();
+        let mut child = spawn_file_holder(&path);
         let cli = Cli { path, kill: true };
         let mut session = handle_ext::ScanSession::default();
         process_ext::IMAGE_PATH_CALLS.set(0);
@@ -419,8 +443,6 @@ mod tests {
                 expected
             );
         }
-        assert_eq!(scan_status(false), std::process::ExitCode::SUCCESS);
-        assert_eq!(scan_status(true), std::process::ExitCode::from(2));
     }
 
     #[test]

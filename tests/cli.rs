@@ -1,16 +1,16 @@
 use std::process::Command;
 
+fn reports_pid(stdout: &str, pid: u32) -> bool {
+    let row = format!("pid: {pid}");
+    stdout.lines().any(|line| line == row)
+}
+
 fn assert_found_this_process(result: &std::process::Output) {
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(0), "{stderr}");
     assert!(stderr.is_empty(), "{stderr}");
     let output = String::from_utf8_lossy(&result.stdout);
-    assert!(
-        output
-            .lines()
-            .any(|line| line == format!("pid: {}", std::process::id())),
-        "{output}"
-    );
+    assert!(reports_pid(&output, std::process::id()), "{output}");
 }
 
 #[test]
@@ -161,12 +161,23 @@ fn scanning_the_cli_image_finds_an_external_holder_but_not_the_scanner() -> anyh
         .spawn()?;
     let scanner = child.id();
     let output = child.wait_with_output()?;
-    assert_found_this_process(&output);
-    let scanner_row = format!("pid: {scanner}");
-    assert!(
-        !String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .any(|line| line == scanner_row)
-    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    // Unrelated directory watches can exhaust the budget after finding the holder.
+    match output.status.code() {
+        Some(0) => assert!(stderr.is_empty(), "{stderr}"),
+        Some(2) => {
+            let warning = "Warning: scan: Scan stopped at the timeout limit \
+                           (16 timeouts in this scan). Results may be incomplete.";
+            assert!(
+                stderr.lines().eq([warning]),
+                "Unexpected stderr: {stderr:?}"
+            );
+        }
+        status => panic!("Unexpected scan status {status:?}: {stderr}"),
+    }
+    assert!(reports_pid(&stdout, std::process::id()), "{stdout}");
+    assert!(!reports_pid(&stdout, scanner), "{stdout}");
     Ok(())
 }
