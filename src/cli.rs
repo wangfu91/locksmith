@@ -69,13 +69,13 @@ fn has_standalone_console() -> bool {
 
 fn run_scan(cli: &Cli) -> anyhow::Result<ExitCode> {
     let start = Instant::now();
-    let mut budget = handle_ext::Budget::default();
-    let scan = scan_target(cli, &mut budget, "scan")?;
+    let mut session = handle_ext::ScanSession::default();
+    let scan = scan_target(cli, &mut session, "scan")?;
     scan.print_results(start);
     if !cli.kill || scan.processes.is_empty() {
         return Ok(scan_status(scan.partial));
     }
-    confirm_and_terminate(cli, &scan, &mut budget)
+    confirm_and_terminate(cli, &scan, &mut session)
 }
 
 /// Recheck the target and its users after confirmation. Only processes from
@@ -83,12 +83,12 @@ fn run_scan(cli: &Cli) -> anyhow::Result<ExitCode> {
 fn confirm_and_terminate(
     cli: &Cli,
     scan: &ScanResult,
-    budget: &mut handle_ext::Budget,
+    session: &mut handle_ext::ScanSession,
 ) -> anyhow::Result<ExitCode> {
     if scan.unverified {
         return Ok(scan_status(true));
     }
-    if budget.exhausted() {
+    if session.exhausted() {
         eprintln!("Scan budget exhausted. Cannot revalidate. No processes terminated.");
         return Ok(scan_status(true));
     }
@@ -104,7 +104,7 @@ fn confirm_and_terminate(
     }
 
     // Re-scan after user interaction. Never terminate a newly discovered PID.
-    let fresh = scan_target(cli, budget, "confirmation")?;
+    let fresh = scan_target(cli, session, "confirmation")?;
     scan.target.verify_identity(&fresh.target)?;
     if fresh.partial {
         eprintln!("Confirmation scan incomplete. No processes terminated.");
@@ -266,7 +266,7 @@ impl ScanResult {
 /// revalidation without querying display metadata.
 fn scan_target(
     cli: &Cli,
-    budget: &mut handle_ext::Budget,
+    session: &mut handle_ext::ScanSession,
     stage: &str,
 ) -> anyhow::Result<ScanResult> {
     let mut target = path_ext::Target::open(&cli.path)?;
@@ -274,7 +274,7 @@ fn scan_target(
     if cli.kill {
         target.prepare_for_termination()?;
     }
-    let discovery = discovery::discover(&target, budget);
+    let discovery = discovery::discover(&target, session);
     let partial = discovery.incomplete();
     let Discovery {
         matches,
@@ -293,7 +293,7 @@ fn scan_target(
     if handle_error.is_some() {
         eprintln!("Warning: {stage}: Could not scan open handles; results may be incomplete.");
     } else if interrupted {
-        if budget.exhausted() {
+        if session.exhausted() {
             eprintln!(
                 "Warning: {stage}: Scan stopped at the timeout limit ({timeouts} timeouts in this scan). Results may be incomplete."
             );
@@ -327,7 +327,6 @@ mod tests {
 
     #[test]
     fn neither_scan_mode_reports_the_scanner_itself() {
-        let _guard = crate::workers::isolate_workers();
         let path = std::env::current_exe().unwrap();
         let _held = std::fs::File::open(&path).unwrap();
         for kill in [false, true] {
@@ -335,7 +334,8 @@ mod tests {
                 path: path.clone(),
                 kill,
             };
-            let result = scan_target(&cli, &mut handle_ext::Budget::default(), "scan").unwrap();
+            let result =
+                scan_target(&cli, &mut handle_ext::ScanSession::default(), "scan").unwrap();
             assert!(!result.processes.contains_key(&std::process::id()));
             assert_eq!(scan_status(result.partial), ExitCode::SUCCESS);
         }
@@ -372,7 +372,6 @@ mod tests {
     #[test]
     fn confirmation_keeps_matching_processes_without_querying_image_paths() {
         use std::process::{Command, Stdio};
-        let _guard = crate::workers::isolate_workers();
         let path = std::env::current_exe().unwrap();
         // The child inherits an open handle to this executable and waits for input.
         let mut child = Command::new("cmd.exe")
@@ -383,14 +382,14 @@ mod tests {
             .spawn()
             .unwrap();
         let cli = Cli { path, kill: true };
-        let mut budget = handle_ext::Budget::default();
+        let mut session = handle_ext::ScanSession::default();
         process_ext::IMAGE_PATH_CALLS.set(0);
-        let initial = scan_target(&cli, &mut budget, "scan").unwrap();
+        let initial = scan_target(&cli, &mut session, "scan").unwrap();
         assert_eq!(process_ext::IMAGE_PATH_CALLS.get(), 0);
         initial.print_results(Instant::now());
         let count = process_ext::IMAGE_PATH_CALLS.get();
         assert_eq!(count, initial.processes.len());
-        let fresh = scan_target(&cli, &mut budget, "confirmation").unwrap();
+        let fresh = scan_target(&cli, &mut session, "confirmation").unwrap();
         let pid = child.id();
         child.wait().unwrap();
         assert!(initial.processes[&pid].same_identity(&fresh.processes[&pid]));

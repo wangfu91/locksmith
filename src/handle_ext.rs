@@ -1,6 +1,6 @@
 mod stalled_queries;
 
-use stalled_queries::{STALLED, StalledQuery};
+use stalled_queries::{StalledQueries, StalledQuery};
 use std::{collections::HashMap, ffi::c_void, path::PathBuf, rc::Rc};
 
 use anyhow::{anyhow, ensure};
@@ -35,6 +35,7 @@ use crate::{
     nt_ext,
     path_ext::{Matcher, ScanMode, Target},
     process_ext::Process,
+    workers::WorkerLimit,
 };
 
 /// Matches and coverage of one handle scan. A timed-out query can leave a gap
@@ -90,20 +91,20 @@ impl HandleScan {
     /// Termination requires direct evidence and never uses PID-only matches.
     fn record_stall(
         &mut self,
-        budget: &mut Budget,
+        session: &mut ScanSession,
         target: &Target,
-        lookup: impl FnOnce() -> Lookup,
+        lookup: impl FnOnce(&WorkerLimit) -> Lookup,
     ) {
         self.timeouts += 1;
-        budget.charge();
+        session.charge();
         if self.timeouts == 1
-            && !budget.exhausted()
+            && !session.exhausted()
             && target.scan_mode().allows_supplemental_lookup()
             && target.single_link
         {
-            match lookup() {
+            match lookup(&session.workers) {
                 Lookup::TimedOut => {
-                    budget.charge();
+                    session.charge();
                     self.lookup_timeout = true;
                 }
                 Lookup::Finished(processes) => {
@@ -115,22 +116,28 @@ impl HandleScan {
                 }
             }
         }
-        self.interrupted |= budget.exhausted();
+        self.interrupted |= session.exhausted();
     }
 }
 
-/// Shared by the initial scan and any confirmation scan. Each stalled worker
-/// can outlive its caller, so rescanning must not reset the limit.
+/// One CLI invocation, including any confirmation scan. A repeated handle
+/// can be skipped while its first query is still pending.
 #[derive(Default)]
-pub struct Budget {
-    used: usize,
+pub(crate) struct ScanSession {
+    timeouts_used: usize,
+    stalled_queries: StalledQueries,
+    workers: WorkerLimit,
 }
-impl Budget {
-    pub fn exhausted(&self) -> bool {
-        self.used >= SCAN_LIMIT
+
+impl ScanSession {
+    /// The initial scan and confirmation share the same timeout budget.
+    pub(crate) fn exhausted(&self) -> bool {
+        self.timeouts_used >= SCAN_LIMIT
     }
+
+    /// Count a real timeout even if the worker finishes later.
     fn charge(&mut self) {
-        self.used += 1;
+        self.timeouts_used += 1;
     }
 }
 
@@ -175,8 +182,8 @@ fn file_snapshot(target_value: usize) -> anyhow::Result<FileSnapshot> {
 
 /// Find processes with handles matching the target. A read-only scan may also
 /// use the target itself to recover matches missed by a stalled query.
-pub fn enum_handles(target: &Target, budget: &mut Budget) -> HandleScan {
-    if budget.exhausted() {
+pub fn enum_handles(target: &Target, session: &mut ScanSession) -> HandleScan {
+    if session.exhausted() {
         return HandleScan {
             interrupted: true,
             ..Default::default()
@@ -217,6 +224,7 @@ pub fn enum_handles(target: &Target, budget: &mut Budget) -> HandleScan {
         while let Some(pending) = batcher.next_batch(&scan, &deferred, &mut cache) {
             let active = match Worker::get_or_start(
                 &mut worker,
+                &session.workers,
                 snapshot.known_file_type,
                 &target.matcher,
             ) {
@@ -224,14 +232,14 @@ pub fn enum_handles(target: &Target, budget: &mut Budget) -> HandleScan {
                 Err(error) => return scan.start_failed(error),
             };
             let probe = pass == Pass::Initial && scan.timeouts > 0;
-            let mut outcome = active.run(pending, probe);
+            let mut outcome = active.run(pending, probe, &mut session.stalled_queries);
             scan.merge_batch(&mut outcome, &mut deferred, &cache);
             match outcome.status {
                 BatchStatus::Completed => {}
                 BatchStatus::Stalled => {
                     worker = None;
-                    scan.record_stall(budget, target, || {
-                        crate::file_holders::lookup(target, TIMEOUT)
+                    scan.record_stall(session, target, |workers| {
+                        crate::file_holders::lookup(target, TIMEOUT, workers)
                     });
                     if scan.interrupted {
                         return scan;
@@ -325,6 +333,8 @@ struct InFlightQuery {
 /// results and pending handles while the worker keeps the in-flight handle.
 #[derive(Default)]
 struct Batch {
+    /// Weak references to pending queries from earlier batches or the initial scan.
+    stalled: Vec<StalledQuery>,
     skipped_blocked_handles: usize,
     pending: Pending,
     probe: bool,
@@ -380,23 +390,28 @@ impl Worker {
     /// Reuses the live worker across passes. Only a new worker captures the snapshot's type hint.
     fn get_or_start<'a>(
         worker: &'a mut Option<Self>,
+        workers: &WorkerLimit,
         known_file_type: bool,
         matcher: &Matcher,
     ) -> std::io::Result<&'a Self> {
         match worker {
             Some(active) => Ok(active),
-            None => Ok(worker.insert(Self::start(known_file_type, matcher.clone())?)),
+            None => Ok(worker.insert(Self::start(workers, known_file_type, matcher.clone())?)),
         }
     }
 
     /// Starts a worker that processes one batch at a time outside the scanner thread.
-    fn start(known_file_type: bool, matcher: Matcher) -> std::io::Result<Self> {
+    fn start(
+        workers: &WorkerLimit,
+        known_file_type: bool,
+        matcher: Matcher,
+    ) -> std::io::Result<Self> {
         let (jobs, rx) = mpsc::channel::<Arc<Mutex<Batch>>>();
         let (tx, done) = mpsc::channel();
-        crate::workers::spawn(move || {
+        workers.spawn(move || {
             for job in rx {
-                let stalled = STALLED.snapshot();
                 let mut batch = job.lock().unwrap();
+                let stalled = std::mem::take(&mut batch.stalled);
                 while let Some((slot @ (pid, _), handle)) = batch.pending.pop_front() {
                     // Closing a skipped duplicate also happens outside the lock.
                     let handle = Arc::new(handle);
@@ -433,8 +448,9 @@ impl Worker {
     }
 
     /// Dispatches a batch and returns its recoverable work even if dispatch fails.
-    fn run(&self, pending: Pending, probe: bool) -> BatchOutcome {
+    fn run(&self, pending: Pending, probe: bool, stalled: &mut StalledQueries) -> BatchOutcome {
         let job = Arc::new(Mutex::new(Batch {
+            stalled: stalled.snapshot(),
             pending,
             probe,
             ..Default::default()
@@ -442,12 +458,13 @@ impl Worker {
         if self.jobs.send(job.clone()).is_err() {
             return std::mem::take(&mut *job.lock().unwrap()).into_outcome(BatchStatus::Failed);
         }
-        Self::wait_for_batch(&job, |wait| self.done.recv_timeout(wait))
+        Self::wait_for_batch(&job, stalled, |wait| self.done.recv_timeout(wait))
     }
 
-    /// Waits against the current handle's deadline and detaches progress under the batch lock.
+    /// Detaches progress under the batch lock and records only an in-flight timeout.
     fn wait_for_batch(
         job: &Mutex<Batch>,
+        stalled: &mut StalledQueries,
         mut receive: impl FnMut(Duration) -> Result<(), mpsc::RecvTimeoutError>,
     ) -> BatchOutcome {
         let mut wait = TIMEOUT;
@@ -468,7 +485,7 @@ impl Worker {
             let mut retired = std::mem::take(&mut *batch);
             drop(batch);
             let status = if let Some(current) = retired.current.take() {
-                STALLED.register(current.query);
+                stalled.register(current.query);
                 BatchStatus::Stalled
             } else if !retired.pending.is_empty() {
                 BatchStatus::Failed
@@ -832,7 +849,6 @@ mod tests {
 
     #[test]
     fn stalled_batch_preserves_results_and_leaves_remaining_work_for_replacement() {
-        let _guard = crate::workers::isolate_workers();
         let executable = std::env::current_exe().unwrap();
         let open = || OwnedHandle::from(std::fs::File::open(&executable).unwrap());
         let (jobs, rx) = mpsc::channel::<Arc<Mutex<Batch>>>();
@@ -864,16 +880,22 @@ mod tests {
             assert!(tx.send(()).is_err());
         });
         let pid = std::process::id();
+        let mut session = ScanSession::default();
+        let first_blocked = open();
+        let alias = first_blocked.try_clone().unwrap();
         let batch = worker.run(
             VecDeque::from([
                 ((1, 0), open()),
-                ((2, 0), open()),
+                ((2, 0), first_blocked),
                 ((pid, 1), open()),
                 ((3, 0), open()),
             ]),
             false,
+            &mut session.stalled_queries,
         );
         drop(worker);
+        assert!(session.stalled_queries.snapshot()[0].matches(&alias));
+        assert!(ScanSession::default().stalled_queries.snapshot().is_empty());
         assert_eq!(batch.status, BatchStatus::Stalled);
         assert_eq!(batch.results, vec![1]);
         assert_eq!(batch.deferred, [(4, 1)]);
@@ -887,7 +909,7 @@ mod tests {
         );
         let mut batches = batcher(vec![(pid, 2)]);
         batches.reclaimed = batch.pending;
-        let pending = batches
+        let mut pending = batches
             .next_batch(&scan, &HashSet::new(), &mut cache)
             .unwrap();
         assert_eq!(batches.entries.len(), 1);
@@ -900,11 +922,19 @@ mod tests {
                 .is_none()
         );
         assert_eq!(batches.entries.len(), 0);
-        let next = Worker::start(true, Target::open(&executable).unwrap().matcher)
-            .unwrap()
-            .run(pending, false);
+        // Confirmation can see the same blocked object alongside a different open.
+        pending.push_front(((2, 0), alias));
+        let next = Worker::start(
+            &session.workers,
+            true,
+            Target::open(&executable).unwrap().matcher,
+        )
+        .unwrap()
+        .run(pending, false, &mut session.stalled_queries);
         resume.send(()).unwrap();
         old.join().unwrap();
+        assert!(session.stalled_queries.snapshot().is_empty());
+        assert_eq!(next.skipped_blocked_handles, 1);
         assert_eq!(batch.results, [1]);
         assert_eq!(next.status, BatchStatus::Completed);
         assert_eq!(next.results, [3]);
@@ -912,13 +942,18 @@ mod tests {
 
     #[test]
     fn matched_pid_is_skipped_inside_the_batch() {
-        let _guard = crate::workers::isolate_workers();
         let path = std::env::current_exe().unwrap();
         let open = || OwnedHandle::from(std::fs::File::open(&path).unwrap());
-        let worker = Worker::start(true, Target::open(&path).unwrap().matcher).unwrap();
+        let worker = Worker::start(
+            &WorkerLimit::default(),
+            true,
+            Target::open(&path).unwrap().matcher,
+        )
+        .unwrap();
         let batch = worker.run(
             VecDeque::from([((7, 0), open()), ((7, 0), open()), ((9, 0), open())]),
             false,
+            &mut StalledQueries::default(),
         );
         assert_eq!(batch.status, BatchStatus::Completed);
         assert!(batch.pending.is_empty());
@@ -942,10 +977,10 @@ mod tests {
         assert!(matches!(check((8, 2), &alias, false), Query::Blocked));
         assert!(matches!(check(slot, &reopened, true), Query::Match));
         let mut scan = HandleScan::default();
-        let mut budget = Budget::default();
-        scan.record_stall(&mut budget, &target, || panic!("termination lookup"));
+        let mut session = ScanSession::default();
+        scan.record_stall(&mut session, &target, |_| panic!("termination lookup"));
         assert!(scan.processes.is_empty());
-        assert_eq!(budget.used, 1);
+        assert_eq!(session.timeouts_used, 1);
         drop(old);
         assert!(matches!(check(slot, &alias, true), Query::Match));
     }
@@ -958,12 +993,12 @@ mod tests {
         let holder =
             Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION, ScanMode::ReadOnly).unwrap();
         let mut scan = HandleScan::default();
-        let mut budget = Budget::default();
-        scan.record_stall(&mut budget, &target, || Lookup::Finished(vec![holder]));
-        scan.record_stall(&mut budget, &target, || panic!("second lookup"));
+        let mut session = ScanSession::default();
+        scan.record_stall(&mut session, &target, |_| Lookup::Finished(vec![holder]));
+        scan.record_stall(&mut session, &target, |_| panic!("second lookup"));
         assert!(scan.processes.contains_key(&pid));
         assert_eq!(scan.timeouts, 2);
-        assert_eq!(budget.used, 2);
+        assert_eq!(session.timeouts_used, 2);
         assert!(!scan.interrupted && !scan.lookup_timeout);
     }
 
@@ -973,12 +1008,12 @@ mod tests {
         let target = Target::open(file.path()).unwrap();
         for result in [Lookup::Finished(vec![]), Lookup::TimedOut] {
             let mut scan = HandleScan::default();
-            let mut budget = Budget::default();
+            let mut session = ScanSession::default();
             let timed_out = matches!(result, Lookup::TimedOut);
-            scan.record_stall(&mut budget, &target, || result);
-            scan.record_stall(&mut budget, &target, || panic!("retried lookup"));
+            scan.record_stall(&mut session, &target, |_| result);
+            scan.record_stall(&mut session, &target, |_| panic!("retried lookup"));
             assert_eq!(scan.lookup_timeout, timed_out);
-            assert_eq!(budget.used, 2 + usize::from(timed_out));
+            assert_eq!(session.timeouts_used, 2 + usize::from(timed_out));
             assert!(!scan.interrupted);
         }
     }
@@ -989,15 +1024,16 @@ mod tests {
         let target = Target::open(file.path()).unwrap();
         for remaining in [1, 2] {
             let mut scan = HandleScan::default();
-            let mut budget = Budget {
-                used: SCAN_LIMIT - remaining,
+            let mut session = ScanSession {
+                timeouts_used: SCAN_LIMIT - remaining,
+                ..Default::default()
             };
-            scan.record_stall(&mut budget, &target, || {
+            scan.record_stall(&mut session, &target, |_| {
                 assert_eq!(remaining, 2, "lookup after budget exhaustion");
                 Lookup::TimedOut
             });
             assert_eq!(scan.lookup_timeout, remaining == 2);
-            assert_eq!(budget.used, SCAN_LIMIT);
+            assert_eq!(session.timeouts_used, SCAN_LIMIT);
             assert!(scan.interrupted);
         }
     }
@@ -1010,7 +1046,7 @@ mod tests {
         let target = Target::open(file.path()).unwrap();
         assert!(!target.single_link);
         let mut scan = HandleScan::default();
-        scan.record_stall(&mut Budget::default(), &target, || {
+        scan.record_stall(&mut ScanSession::default(), &target, |_| {
             panic!("ambiguous lookup")
         });
         assert!(scan.processes.is_empty());
@@ -1020,11 +1056,11 @@ mod tests {
     fn exhausted_budget_is_not_reset_by_confirmation() {
         let mut target = Target::open(std::env::current_exe().unwrap()).unwrap();
         target.prepare_for_termination().unwrap();
-        let mut budget = Budget::default();
+        let mut session = ScanSession::default();
         for _ in 0..SCAN_LIMIT {
-            budget.charge();
+            session.charge();
         }
-        let scan = enum_handles(&target, &mut budget);
+        let scan = enum_handles(&target, &mut session);
         assert!(scan.interrupted && scan.processes.is_empty());
         assert_eq!(scan.timeouts, 0);
     }
@@ -1034,7 +1070,8 @@ mod tests {
         let (jobs, rx) = mpsc::channel();
         let (_tx, done) = mpsc::channel();
         drop(rx);
-        let outcome = Worker { jobs, done }.run(one_pending_handle(), false);
+        let outcome =
+            Worker { jobs, done }.run(one_pending_handle(), false, &mut StalledQueries::default());
         assert_eq!(outcome.status, BatchStatus::Failed);
         assert_eq!(outcome.pending.len(), 1);
     }
@@ -1058,7 +1095,7 @@ mod tests {
             drop(batch);
             drop(tx);
         });
-        let outcome = worker.run(one_pending_handle(), false);
+        let outcome = worker.run(one_pending_handle(), false, &mut StalledQueries::default());
         thread.join().unwrap();
         assert_eq!(outcome.status, BatchStatus::Failed);
         assert_eq!(outcome.results, [7]);
@@ -1072,7 +1109,9 @@ mod tests {
             ..Default::default()
         });
         let mut events = [Err(mpsc::RecvTimeoutError::Timeout)].into_iter();
-        let outcome = Worker::wait_for_batch(&job, |_| events.next().unwrap());
+        let outcome = Worker::wait_for_batch(&job, &mut StalledQueries::default(), |_| {
+            events.next().unwrap()
+        });
         assert_eq!(outcome.status, BatchStatus::Failed);
         assert_eq!(outcome.pending.len(), 1);
         assert!(job.lock().unwrap().pending.is_empty());
@@ -1091,7 +1130,7 @@ mod tests {
                 ..Default::default()
             });
             let mut events = [Err(Timeout), notice].into_iter();
-            let outcome = Worker::wait_for_batch(&job, |wait| {
+            let outcome = Worker::wait_for_batch(&job, &mut StalledQueries::default(), |wait| {
                 assert_eq!(wait, TIMEOUT);
                 if events.len() == 1 {
                     assert!(job.try_lock().unwrap().results.is_empty());
@@ -1108,7 +1147,7 @@ mod tests {
     fn new_in_flight_handle_gets_its_remaining_time() {
         let job = Mutex::new(Batch::default());
         let mut events = [Err(mpsc::RecvTimeoutError::Timeout), Ok(())].into_iter();
-        let outcome = Worker::wait_for_batch(&job, |wait| {
+        let outcome = Worker::wait_for_batch(&job, &mut StalledQueries::default(), |wait| {
             let mut batch = job.try_lock().unwrap();
             if events.len() == 2 {
                 let file = Arc::new(OwnedHandle::from(tempfile::tempfile().unwrap()));

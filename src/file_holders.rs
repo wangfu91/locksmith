@@ -4,6 +4,7 @@ use crate::{
     handle_ext::handle_to_nt_path,
     path_ext::{Target, file_id},
     process_ext::Process,
+    workers::WorkerLimit,
 };
 use std::{
     collections::HashSet,
@@ -134,12 +135,13 @@ fn open_matching(path: &Path, id: &Identity, name: &Path, deadline: Instant) -> 
 /// Opening processes, checking liveness and reopening the path share one
 /// deadline. A late worker can finish independently of the caller.
 fn bounded(
+    workers: &WorkerLimit,
     deadline: Instant,
     job: impl FnOnce() -> Option<Vec<(u32, OwnedHandle)>> + Send + 'static,
 ) -> Lookup {
     let (send, recv) = mpsc::channel();
 
-    if crate::workers::spawn(move || {
+    let worker = workers.spawn(move || {
         let result = job();
         // Classify by completion time even if the receiver has not timed out yet.
         let _ = send.send(if Instant::now() < deadline {
@@ -147,9 +149,8 @@ fn bounded(
         } else {
             Reply::Expired
         });
-    })
-    .is_err()
-    {
+    });
+    if worker.is_err() {
         return Lookup::Finished(Vec::new());
     }
     receive(&recv, deadline)
@@ -207,7 +208,7 @@ fn open_candidates(first: HashSet<u32>, deadline: Instant) -> Option<Vec<(u32, O
 
 /// Runs a read-only lookup with an independent target handle so the worker
 /// can finish safely even if the caller stops waiting.
-pub fn lookup(target: &Target, timeout: Duration) -> Lookup {
+pub(crate) fn lookup(target: &Target, timeout: Duration, workers: &WorkerLimit) -> Lookup {
     // SAFETY: the target owns the source through duplication. Only the
     // independent duplicate crosses the worker boundary.
     let source_handle = unsafe { BorrowedHandle::borrow_raw(target.handle().0) };
@@ -217,7 +218,7 @@ pub fn lookup(target: &Target, timeout: Duration) -> Lookup {
     let requested_path = target.requested_path.clone();
     let nt_path = target.nt_path.clone();
     let deadline = Instant::now() + timeout;
-    bounded(deadline, move || {
+    bounded(workers, deadline, move || {
         lookup_verified_holders(duplicate, &requested_path, &nt_path, deadline, query)
     })
 }
@@ -433,11 +434,11 @@ mod deadline_tests {
 
     #[test]
     fn unavailable_lookup_and_stall_are_distinct() {
-        let _guard = crate::workers::isolate_workers();
-        let failed = bounded(Instant::now() + Duration::from_secs(5), || None);
+        let workers = WorkerLimit::default();
+        let failed = bounded(&workers, Instant::now() + Duration::from_secs(5), || None);
         assert!(matches!(failed, Lookup::Finished(items) if items.is_empty()));
         let (resume, wait) = mpsc::channel::<()>();
-        let blocked = bounded(Instant::now(), move || {
+        let blocked = bounded(&workers, Instant::now(), move || {
             let _ = wait.recv();
             None
         });

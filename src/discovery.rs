@@ -18,8 +18,11 @@ pub(crate) struct Discovery {
 
 /// Scan other processes only. The scanner also maps its own executable
 /// and DLLs, which must never count as evidence of an external holder.
-pub(crate) fn discover(target: &path_ext::Target, budget: &mut handle_ext::Budget) -> Discovery {
-    let handles = handle_ext::enum_handles(target, budget);
+pub(crate) fn discover(
+    target: &path_ext::Target,
+    session: &mut handle_ext::ScanSession,
+) -> Discovery {
+    let handles = handle_ext::enum_handles(target, session);
     let mut excluded_pids: HashSet<_> = handles.processes.keys().copied().collect();
     excluded_pids.insert(std::process::id());
     let modules = process_ext::scan_process_modules(target, &excluded_pids);

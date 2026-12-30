@@ -1,14 +1,12 @@
-//! A weak registry of timed-out worker duplicates shared across scans.
+//! Weak references to one command's timed-out worker duplicates.
 //! Snapshots never keep a blocked file open after the worker returns.
 
 use super::HandleSlot;
 use std::{
     os::windows::io::{AsRawHandle, OwnedHandle},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Weak},
 };
 use windows::Win32::Foundation::{CompareObjectHandles, HANDLE};
-
-pub(super) static STALLED: StalledQueries = StalledQueries(Mutex::new(Vec::new()));
 
 /// A source slot is a search hint only. Windows can reuse either number.
 #[derive(Clone)]
@@ -42,25 +40,22 @@ impl StalledQuery {
     }
 }
 
-/// Synchronized only at timeout and batch boundaries, never around native calls.
+/// Only the scanner updates this list. Each worker receives a weak snapshot.
 #[derive(Default)]
-pub(super) struct StalledQueries(Mutex<Vec<StalledQuery>>);
+pub(super) struct StalledQueries(Vec<StalledQuery>);
 
 impl StalledQueries {
-    /// Record only the query the scanner actually stopped waiting for.
-    pub(super) fn register(&self, query: StalledQuery) {
-        let mut entries = self.0.lock().unwrap();
-        entries.retain(|q| q.handle.strong_count() > 0);
+    /// Remember a timeout without keeping the worker's file open.
+    pub(super) fn register(&mut self, query: StalledQuery) {
         if query.handle.strong_count() > 0 {
-            entries.push(query);
+            self.0.push(query);
         }
     }
 
-    /// Prune completed queries. A worker can still finish after this snapshot.
-    pub(super) fn snapshot(&self) -> Vec<StalledQuery> {
-        let mut entries = self.0.lock().unwrap();
-        entries.retain(|q| q.handle.strong_count() > 0);
-        entries.clone()
+    /// Drop expired entries before dispatch. A worker can still finish later.
+    pub(super) fn snapshot(&mut self) -> Vec<StalledQuery> {
+        self.0.retain(|q| q.handle.strong_count() > 0);
+        self.0.clone()
     }
 }
 
@@ -70,7 +65,7 @@ mod tests {
 
     #[test]
     fn snapshot_detects_aliases_but_does_not_pin_completed_queries() {
-        let registry = StalledQueries::default();
+        let mut registry = StalledQueries::default();
         let file = tempfile::NamedTempFile::new().unwrap();
         let owner = Arc::new(OwnedHandle::from(file.reopen().unwrap()));
         let alias = owner.try_clone().unwrap();
