@@ -29,11 +29,6 @@ pub(crate) enum ScanMode {
 }
 
 impl ScanMode {
-    /// Whether the scanner may report its own process.
-    pub(crate) fn includes_host(self) -> bool {
-        matches!(self, Self::ReadOnly)
-    }
-
     /// Whether a stalled scan may add display-only PID matches.
     pub(crate) fn allows_supplemental_lookup(self) -> bool {
         matches!(self, Self::ReadOnly)
@@ -451,11 +446,10 @@ mod kill_tests {
     use super::*;
 
     #[test]
-    fn preparing_a_target_changes_host_lookup_and_access_policy_together() {
+    fn preparing_a_target_changes_lookup_and_access_policy_together() {
         let mut target = Target::open(std::env::current_exe().unwrap()).unwrap();
         let mode = target.scan_mode();
         assert_eq!(mode, ScanMode::ReadOnly);
-        assert!(mode.includes_host());
         assert!(mode.allows_supplemental_lookup());
         assert!(!mode.requests_termination_access());
 
@@ -467,7 +461,6 @@ mod kill_tests {
                 file_id: file_id(target.handle()).unwrap()
             }
         );
-        assert!(!mode.includes_host());
         assert!(!mode.allows_supplemental_lookup());
         assert!(mode.requests_termination_access());
     }

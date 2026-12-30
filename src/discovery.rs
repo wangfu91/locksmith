@@ -12,7 +12,6 @@ pub(crate) struct Discovery {
     pub(crate) skipped_blocked_handles: usize,
     pub(crate) unverified: bool,
     pub(crate) interrupted: bool,
-    pub(crate) host_handles_skipped: bool,
     pub(crate) handle_error: Option<anyhow::Error>,
     pub(crate) module_error: Option<anyhow::Error>,
 }
@@ -49,7 +48,6 @@ impl Discovery {
             timeouts: scan.timeouts + usize::from(scan.lookup_timeout),
             unverified: scan.unverified,
             interrupted: scan.interrupted,
-            host_handles_skipped: scan.host_handles_skipped,
             handle_error: scan.error,
             module_error,
         }
@@ -59,7 +57,6 @@ impl Discovery {
     pub(crate) fn incomplete(&self) -> bool {
         self.handle_error.is_some()
             || self.module_error.is_some()
-            || self.host_handles_skipped
             || self.interrupted
             || self.unverified
     }

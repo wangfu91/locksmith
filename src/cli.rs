@@ -282,7 +282,6 @@ fn scan_target(
         skipped_blocked_handles,
         unverified,
         interrupted,
-        host_handles_skipped,
         handle_error,
         module_error,
     } = discovery;
@@ -303,11 +302,6 @@ fn scan_target(
                 "Warning: {stage}: Handle scan stopped unexpectedly. Results may be incomplete."
             );
         }
-    }
-    if host_handles_skipped {
-        eprintln!(
-            "Warning: {stage}: Host process handles were skipped. Results may be incomplete."
-        );
     }
     if module_error.is_some() {
         eprintln!("Warning: {stage}: Could not scan process modules; results may be incomplete.");

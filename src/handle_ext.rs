@@ -48,8 +48,6 @@ pub struct HandleScan {
     /// Known pending object checks omitted across both passes.
     pub skipped_blocked_handles: usize,
     pub interrupted: bool,
-    /// Host handles were needed but worker duplicates could not be excluded reliably.
-    pub host_handles_skipped: bool,
     /// A stage failure can occur after the snapshot has already exposed a coverage gap.
     pub error: Option<anyhow::Error>,
     /// A matching handle could not be verified for termination.
@@ -219,32 +217,6 @@ fn file_snapshot(target_value: usize) -> anyhow::Result<FileSnapshot> {
     })
 }
 
-/// Retries once if worker handles change during the snapshot, since the host
-/// may reuse their values. Preserves non-host slots if the retry fails.
-fn handle_snapshot<T>(
-    scan: &mut HandleScan,
-    check_host: bool,
-    mut query: impl FnMut() -> anyhow::Result<T>,
-    mut duplicates: impl FnMut() -> Option<Vec<usize>>,
-) -> anyhow::Result<(T, Option<Vec<usize>>)> {
-    if !check_host || scan.host_handles_skipped {
-        return Ok((query()?, None));
-    }
-    let before = duplicates();
-    let first = query()?;
-    let after = duplicates();
-    let (snapshot, excluded) = if before == after || after.is_none() {
-        (first, after)
-    } else if let Ok(fresh) = query() {
-        let current = duplicates();
-        (fresh, if current == after { current } else { None })
-    } else {
-        (first, None)
-    };
-    scan.host_handles_skipped = excluded.is_none();
-    Ok((snapshot, excluded))
-}
-
 /// Find processes with handles matching the target. A read-only scan may also
 /// use the target itself to recover matches missed by a stalled query.
 pub fn enum_handles(target: &Target, budget: &mut Budget) -> HandleScan {
@@ -254,7 +226,6 @@ pub fn enum_handles(target: &Target, budget: &mut Budget) -> HandleScan {
             ..Default::default()
         };
     }
-    let own_pid = std::process::id();
     let target_value = target.handle().0 as usize;
     let mut cache = ProcessCache::new();
     let mut worker = None;
@@ -272,15 +243,7 @@ pub fn enum_handles(target: &Target, budget: &mut Budget) -> HandleScan {
         {
             break;
         }
-        let check_host = target.scan_mode().includes_host()
-            && !scan.processes.contains_key(&own_pid)
-            && (pass == Pass::Initial || deferred.iter().any(|&(pid, _)| pid == own_pid));
-        let (snapshot, excluded) = match handle_snapshot(
-            &mut scan,
-            check_host,
-            || file_snapshot(target_value),
-            crate::workers::worker_handles_to_exclude,
-        ) {
+        let snapshot = match file_snapshot(target_value) {
             Ok(result) => result,
             Err(error) if pass == Pass::Initial => {
                 scan.error = Some(error);
@@ -294,9 +257,6 @@ pub fn enum_handles(target: &Target, budget: &mut Budget) -> HandleScan {
         let mut batcher = HandleBatcher {
             entries: snapshot.slots.into_iter(),
             pass,
-            own_pid,
-            target_value,
-            excluded,
             mode: target.scan_mode(),
             reclaimed: Pending::new(),
         };
@@ -358,33 +318,19 @@ type ProcessCache = HashMap<u32, Option<Rc<Process>>>;
 struct HandleBatcher {
     entries: std::vec::IntoIter<HandleSlot>,
     pass: Pass,
-    own_pid: u32,
-    target_value: usize,
-    /// `None` excludes the entire host process for this pass.
-    excluded: Option<Vec<usize>>,
     mode: ScanMode,
     reclaimed: Pending,
 }
 
 impl HandleBatcher {
-    /// Skips internal handles, matched processes and slots not requested on the second pass.
+    /// Skips matched processes and slots not requested on the second pass.
     fn should_exclude(
         &self,
         slot: HandleSlot,
         scan: &HandleScan,
         deferred: &HashSet<HandleSlot>,
     ) -> bool {
-        let (pid, value) = slot;
-        if pid == self.own_pid
-            && (value == self.target_value
-                || self
-                    .excluded
-                    .as_ref()
-                    .is_none_or(|handles| handles.contains(&value)))
-        {
-            return true;
-        }
-        scan.processes.contains_key(&pid)
+        scan.processes.contains_key(&slot.0)
             || (self.pass == Pass::Deferred && !deferred.contains(&slot))
     }
 
@@ -498,14 +444,13 @@ impl Worker {
     fn start(known_file_type: bool, matcher: Matcher) -> std::io::Result<Self> {
         let (jobs, rx) = mpsc::channel::<Arc<Mutex<Batch>>>();
         let (tx, done) = mpsc::channel();
-        crate::workers::spawn(move |permit| {
+        crate::workers::spawn(move || {
             for job in rx {
                 let stalled = STALLED.snapshot();
                 let mut batch = job.lock().unwrap();
                 while let Some((slot @ (pid, _), handle)) = batch.pending.pop_front() {
                     // Closing a skipped duplicate also happens outside the lock.
                     let handle = Arc::new(handle);
-                    permit.set_current(Some(&handle));
                     batch.current = Some(InFlightQuery {
                         started_at: Instant::now(),
                         query: StalledQuery::new(slot, &handle),
@@ -519,7 +464,6 @@ impl Worker {
                         query(slot, &handle, &stalled, known_file_type, probe, &matcher)
                     };
                     drop(handle);
-                    permit.set_current(None);
                     batch = job.lock().unwrap();
                     match result {
                         Ok(Query::Match) => batch.results.push(pid),
@@ -838,14 +782,11 @@ mod tests {
         assert!(parse_object_name(buffer).unwrap().as_os_str().is_empty());
     }
 
-    /// Builds an initial pass over a controlled snapshot with no worker exclusions.
+    /// Builds an initial pass over a controlled snapshot.
     fn batcher(slots: Vec<HandleSlot>) -> HandleBatcher {
         HandleBatcher {
             entries: slots.into_iter(),
             pass: Pass::Initial,
-            own_pid: std::process::id(),
-            target_value: 0,
-            excluded: Some(vec![]),
             mode: ScanMode::ReadOnly,
             reclaimed: Pending::new(),
         }
@@ -873,30 +814,20 @@ mod tests {
     }
 
     #[test]
-    fn host_exclusions_and_deferred_handle_slots_are_process_specific() {
+    fn deferred_slots_are_process_specific_and_skip_matched_owners() {
         let mut batches = batcher(vec![]);
         let mut scan = HandleScan::default();
-        let host = batches.own_pid;
-        let other = host + 1;
-        let mut deferred = HashSet::new();
-        batches.excluded = Some(vec![7]);
-        assert!(batches.should_exclude((host, 0), &scan, &deferred));
-        assert!(batches.should_exclude((host, 7), &scan, &deferred));
-        assert!(!batches.should_exclude((host, 8), &scan, &deferred));
-        assert!(!batches.should_exclude((other, 7), &scan, &deferred));
-        batches.excluded = None;
-        assert!(batches.should_exclude((host, 8), &scan, &deferred));
-        assert!(!batches.should_exclude((other, 7), &scan, &deferred));
+        let pid = std::process::id();
+        let deferred = HashSet::from([(pid, 8)]);
+        assert!(!batches.should_exclude((pid, 9), &scan, &deferred));
 
         batches.pass = Pass::Deferred;
-        batches.excluded = Some(vec![]);
-        deferred.insert((host, 8));
-        assert!(batches.should_exclude((other, 8), &scan, &deferred));
-        assert!(batches.should_exclude((host, 9), &scan, &deferred));
-        assert!(!batches.should_exclude((host, 8), &scan, &deferred));
-        let owner = cached_process(&mut ProcessCache::new(), host, ScanMode::ReadOnly).unwrap();
-        scan.processes.insert(host, owner);
-        assert!(batches.should_exclude((host, 8), &scan, &deferred));
+        assert!(batches.should_exclude((pid + 1, 8), &scan, &deferred));
+        assert!(batches.should_exclude((pid, 9), &scan, &deferred));
+        assert!(!batches.should_exclude((pid, 8), &scan, &deferred));
+        let owner = cached_process(&mut ProcessCache::new(), pid, ScanMode::ReadOnly).unwrap();
+        scan.processes.insert(pid, owner);
+        assert!(batches.should_exclude((pid, 8), &scan, &deferred));
     }
 
     #[test]
@@ -925,67 +856,6 @@ mod tests {
         assert_eq!(scan.skipped_blocked_handles, 2);
         assert!(Rc::ptr_eq(&scan.processes[&pid], &owner));
         assert_eq!(deferred, HashSet::from([(pid, 1), (pid, 2)]));
-    }
-
-    #[test]
-    fn snapshot_retries_only_for_changed_host_exclusions() {
-        let active = Some(vec![42]);
-        let idle = Some(vec![]);
-        for (states, expected) in [
-            (vec![], (1, None)),
-            (vec![None, None], (1, None)),
-            (vec![active.clone(), active.clone()], (1, active.clone())),
-            (
-                vec![active.clone(), idle.clone(), idle.clone()],
-                (2, idle.clone()),
-            ),
-            (vec![Some(vec![42, 43]), active, idle], (2, None)),
-        ] {
-            let mut slots = states.into_iter();
-            let mut snapshots = [1, 2].into_iter();
-            let mut scan = HandleScan::default();
-            let check_host = slots.len() > 0;
-            let result = handle_snapshot(
-                &mut scan,
-                check_host,
-                || Ok(snapshots.next().unwrap()),
-                || slots.next().unwrap(),
-            )
-            .unwrap();
-            assert_eq!(result, expected);
-            assert_eq!(
-                scan.host_handles_skipped,
-                check_host && expected.1.is_none()
-            );
-            assert_eq!(snapshots.len(), 2 - expected.0);
-            assert!(slots.next().is_none());
-        }
-    }
-
-    #[test]
-    fn failed_retry_keeps_first_snapshot_and_skips_host() {
-        let mut slots = [Some(vec![42]), Some(vec![])].into_iter();
-        let mut results = [Ok(1), Err(anyhow!("retry failed"))].into_iter();
-        let mut scan = HandleScan::default();
-        let result = handle_snapshot(
-            &mut scan,
-            true,
-            || results.next().unwrap(),
-            || slots.next().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(result, (1, None));
-        assert!(results.next().is_none());
-        assert!(scan.host_handles_skipped);
-        let deferred = handle_snapshot(
-            &mut scan,
-            true,
-            || Ok(2),
-            || panic!("must not retry host handles"),
-        )
-        .unwrap();
-        assert_eq!(deferred, (2, None));
-        assert!(scan.host_handles_skipped);
     }
 
     #[test]

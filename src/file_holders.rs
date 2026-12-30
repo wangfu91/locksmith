@@ -143,7 +143,7 @@ fn bounded(
 ) -> Lookup {
     let (send, recv) = mpsc::channel();
 
-    if let Err(error) = crate::workers::spawn_lookup(move || {
+    if let Err(error) = crate::workers::spawn(move || {
         let result = job();
         // Classify by completion time even if the receiver has not timed out yet.
         let _ = send.send(if Instant::now() < deadline {
