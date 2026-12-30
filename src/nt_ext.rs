@@ -1,4 +1,5 @@
 use anyhow::{Result, bail, ensure};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use windows::{
     Wdk::{
         Foundation::{NtQueryObject, OBJECT_INFORMATION_CLASS},
@@ -42,7 +43,7 @@ pub fn mapped_file_name(
     );
     // SAFETY: a complete C header of integers and an opaque pointer is present.
     let name = unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<UNICODE_STRING>()) };
-    Ok(std::path::PathBuf::from(crate::string_ext::from_buffer(
+    Ok(std::path::PathBuf::from(crate::string_ext::extract_utf16(
         &buffer, name,
     )?))
 }
@@ -62,14 +63,14 @@ pub fn nt_query_information_loop(class: SYSTEM_INFORMATION_CLASS) -> Result<Vec<
 }
 
 pub fn nt_query_object_loop(
-    handle: &Owned<HANDLE>,
+    handle: BorrowedHandle<'_>,
     class: OBJECT_INFORMATION_CLASS,
 ) -> Result<Vec<u8>> {
     query_buffer(512, 1024 * 1024, |buffer, needed| {
         // SAFETY: the borrowed handle, writable slice and length pointer are live.
         unsafe {
             NtQueryObject(
-                Some(**handle),
+                Some(HANDLE(handle.as_raw_handle())),
                 class,
                 Some(buffer.as_mut_ptr().cast()),
                 buffer.len() as u32,

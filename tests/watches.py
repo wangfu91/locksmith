@@ -14,7 +14,7 @@ WAIT_TIMEOUT = 258
 
 @contextmanager
 def pending_watches(directory, count):
-    """Yield once all watches are pending. Use a fresh, private directory."""
+    """Lend the pending watch handles until the caller exits the context."""
     active = []
     errors = []
 
@@ -48,7 +48,7 @@ def pending_watches(directory, count):
             if errors or time.monotonic() >= deadline:
                 raise RuntimeError("Directory watches did not become pending", errors)
             time.sleep(0.01)
-        yield
+        yield tuple(handle for handle, _ in active)
         if not pending():
             raise RuntimeError("Watch ended before the scan finished")
     finally:

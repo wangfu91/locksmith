@@ -2,7 +2,6 @@ use anyhow::Context;
 use clap::{CommandFactory, Parser};
 use colored::Colorize;
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,7 +9,10 @@ use std::rc::Rc;
 use std::time::Instant;
 use windows::Win32::System::Console::GetConsoleProcessList;
 
-use crate::{handle_ext, path_ext, process_ext};
+use crate::{
+    discovery::{self, Discovery},
+    handle_ext, path_ext, process_ext,
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "locksmith", version)]
@@ -33,9 +35,8 @@ struct Cli {
     kill: bool,
 }
 
-/// Entry point for the packaged executable. Parses the host command line
-/// and may exit the process. Applications should call [`crate::scan`].
-pub fn main() -> ExitCode {
+/// Parse arguments and report operational failures on stderr.
+pub(crate) fn run() -> ExitCode {
     match run_cli() {
         Ok(status) => status,
         Err(error) => {
@@ -53,7 +54,7 @@ fn run_cli() -> anyhow::Result<ExitCode> {
         io::stdin().read_line(&mut String::new())?;
         return Ok(ExitCode::SUCCESS);
     }
-    run(&Cli::parse())
+    run_scan(&Cli::parse())
 }
 
 fn has_standalone_console() -> bool {
@@ -66,15 +67,15 @@ fn has_standalone_console() -> bool {
     unsafe { GetConsoleProcessList(&mut processes) == 1 }
 }
 
-fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
+fn run_scan(cli: &Cli) -> anyhow::Result<ExitCode> {
     let start = Instant::now();
-    let mut budget = handle_ext::Budget::default();
-    let scan = find_locker(cli, &mut budget, "scan")?;
-    scan.print_results(start.elapsed());
+    let mut session = handle_ext::ScanSession::default();
+    let scan = scan_target(cli, &mut session, "scan")?;
+    scan.print_results(start);
     if !cli.kill || scan.processes.is_empty() {
         return Ok(scan_status(scan.partial));
     }
-    confirm_and_terminate(cli, &scan, &mut budget)
+    confirm_and_terminate(cli, &scan, &mut session)
 }
 
 /// Recheck the target and its users after confirmation. Only processes from
@@ -82,12 +83,12 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
 fn confirm_and_terminate(
     cli: &Cli,
     scan: &ScanResult,
-    budget: &mut handle_ext::Budget,
+    session: &mut handle_ext::ScanSession,
 ) -> anyhow::Result<ExitCode> {
     if scan.unverified {
         return Ok(scan_status(true));
     }
-    if budget.exhausted() {
+    if session.exhausted() {
         eprintln!("Scan budget exhausted. Cannot revalidate. No processes terminated.");
         return Ok(scan_status(true));
     }
@@ -103,7 +104,7 @@ fn confirm_and_terminate(
     }
 
     // Re-scan after user interaction. Never terminate a newly discovered PID.
-    let fresh = find_locker(cli, budget, "confirmation")?;
+    let fresh = scan_target(cli, session, "confirmation")?;
     scan.target.verify_identity(&fresh.target)?;
     if fresh.partial {
         eprintln!("Confirmation scan incomplete. No processes terminated.");
@@ -155,16 +156,20 @@ struct KillReport {
     failures: Vec<(u32, String)>,
 }
 
+/// Process handles retained by PID for display and identity checks across scans.
+type ProcessMatches = HashMap<u32, Rc<process_ext::Process>>;
+
+/// Rechecks each original process and the target before using the original handle.
 fn kill_processes(
-    processes: &HashMap<u32, ProcessResult>,
-    fresh: &HashMap<u32, ProcessResult>,
+    processes: &ProcessMatches,
+    fresh: &ProcessMatches,
     target: &path_ext::Target,
 ) -> KillReport {
     terminate_all(processes.keys().copied(), |pid| {
-        let original = &processes[&pid].process;
+        let original = &processes[&pid];
         let current = fresh.get(&pid).context("Target use no longer confirmed")?;
         anyhow::ensure!(
-            pid > 4 && pid != std::process::id() && original.same_identity(&current.process),
+            pid > 4 && pid != std::process::id() && original.same_identity(current),
             "Process identity could not be confirmed"
         );
         // Keep both the original object and the last path check alive.
@@ -191,70 +196,90 @@ fn terminate_all(
 struct ScanResult {
     target: path_ext::Target,
     timed_out: bool,
+    skipped_blocked: bool,
     unverified: bool,
-    processes: HashMap<u32, ProcessResult>,
+    processes: ProcessMatches,
     partial: bool,
 }
 
 impl ScanResult {
-    fn should_warn_timeout(&self) -> bool {
-        self.timed_out && self.processes.is_empty() && !self.partial
+    /// Warn once for an empty result unless a stage already explained the gap.
+    fn check_warning(&self) -> Option<&'static str> {
+        if self.partial || !self.processes.is_empty() {
+            return None;
+        }
+        match (self.timed_out, self.skipped_blocked) {
+            (true, true) => Some(
+                "Some checks timed out or were skipped because earlier queries are still blocked.",
+            ),
+            (false, true) => {
+                Some("Some checks were skipped because earlier queries are still blocked.")
+            }
+            (true, false) => Some("Some checks timed out."),
+            (false, false) => None,
+        }
     }
 
-    fn print_results(&self, elapsed: std::time::Duration) {
+    /// Resolves each path once and stops the scan timer before sorting by PID.
+    fn display_rows(&self, start: Instant) -> (Vec<(u32, PathBuf)>, std::time::Duration) {
+        let mut rows: Vec<_> = self
+            .processes
+            .iter()
+            .map(|(&pid, process)| {
+                let path = process
+                    .image_path()
+                    .unwrap_or_else(|_| PathBuf::from("unknown"));
+                (pid, path)
+            })
+            .collect();
+        let elapsed = start.elapsed();
+        rows.sort_unstable_by_key(|(pid, _)| *pid);
+        (rows, elapsed)
+    }
+
+    /// Prints the initial scan without changing the handles retained for confirmation.
+    fn print_results(&self, start: Instant) {
         if self.processes.is_empty() {
-            if !self.partial && !self.timed_out {
+            if !self.partial && self.check_warning().is_none() {
                 eprintln!("No locker found");
             }
             return;
         }
+        let (rows, elapsed) = self.display_rows(start);
         println!(
             "Found {} locker(s) in {:.2}s:\n",
-            self.processes.len(),
+            rows.len(),
             elapsed.as_secs_f64()
         );
-        let mut results: Vec<_> = self.processes.values().collect();
-        results.sort_by_key(|result| result.pid);
-        for result in results {
+        for (pid, path) in rows {
+            let name = path.file_name().unwrap_or_default();
             println!(
-                "pid: {}\nname: {}\npath: {}\n",
-                result.pid,
-                result.name.to_string_lossy(),
-                result.path.display()
+                "pid: {pid}\nname: {}\npath: {}\n",
+                name.to_string_lossy(),
+                path.display()
             );
         }
     }
 }
 
-fn find_locker(
+/// Scans the requested target and retains matches for display or termination
+/// revalidation without querying display metadata.
+fn scan_target(
     cli: &Cli,
-    budget: &mut handle_ext::Budget,
+    session: &mut handle_ext::ScanSession,
     stage: &str,
 ) -> anyhow::Result<ScanResult> {
-    let reference_path = &cli.path;
-
-    if reference_path.as_os_str().is_empty() {
-        return Err(anyhow::anyhow!("Path cannot be empty"));
-    }
-
-    if !reference_path.exists() {
-        return Err(anyhow::anyhow!(
-            "Path does not exist: {}",
-            reference_path.display()
-        ));
-    }
-
-    let mut target = path_ext::Target::open(reference_path)
-        .with_context(|| "Failed to convert Win32 path to NT path")?;
+    let mut target = path_ext::Target::open(&cli.path)?;
 
     if cli.kill {
-        target.prepare_kill()?;
+        target.prepare_for_termination()?;
     }
-    let discovery = crate::discover(&target, cli.kill, budget);
+    let discovery = discovery::discover(&target, session);
     let partial = discovery.incomplete();
-    let crate::Discovery {
+    let Discovery {
         matches,
         timeouts,
+        skipped_blocked_handles,
         unverified,
         interrupted,
         handle_error,
@@ -268,7 +293,7 @@ fn find_locker(
     if handle_error.is_some() {
         eprintln!("Warning: {stage}: Could not scan open handles; results may be incomplete.");
     } else if interrupted {
-        if budget.exhausted() {
+        if session.exhausted() {
             eprintln!(
                 "Warning: {stage}: Scan stopped at the timeout limit ({timeouts} timeouts in this scan). Results may be incomplete."
             );
@@ -285,73 +310,114 @@ fn find_locker(
     let result = ScanResult {
         target,
         timed_out,
+        skipped_blocked: skipped_blocked_handles > 0,
         unverified,
-        processes: describe_matches(matches, |process| process.image_path()),
+        processes: matches,
         partial,
     };
-    if result.should_warn_timeout() {
-        eprintln!(
-            "Warning: {stage}: Some checks timed out. A process may still be using this path."
-        );
+    if let Some(reason) = result.check_warning() {
+        eprintln!("Warning: {stage}: {reason} A process may still be using this path.");
     }
     Ok(result)
-}
-
-fn describe_matches(
-    matches: HashMap<u32, Rc<process_ext::Process>>,
-    mut describe: impl FnMut(&process_ext::Process) -> anyhow::Result<PathBuf>,
-) -> HashMap<u32, ProcessResult> {
-    matches
-        .into_iter()
-        .map(|(pid, process)| {
-            let path = describe(&process).unwrap_or_else(|_| PathBuf::from("unknown"));
-            let name = path.file_name().unwrap_or_default().to_owned();
-            (
-                pid,
-                ProcessResult {
-                    pid,
-                    process,
-                    name,
-                    path,
-                },
-            )
-        })
-        .collect()
-}
-#[derive(Debug)]
-struct ProcessResult {
-    process: Rc<process_ext::Process>,
-    pid: u32,
-    name: OsString,
-    path: PathBuf,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Child, Command, Stdio};
+
+    /// The child inherits the file as stderr and holds it until stdin closes.
+    fn spawn_file_holder(path: &std::path::Path) -> Child {
+        Command::new("cmd.exe")
+            .args(["/d", "/q"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::open(path).unwrap())
+            .spawn()
+            .unwrap()
+    }
 
     #[test]
-    fn display_metadata_failure_preserves_confirmed_match() {
-        let process = Rc::new(
-            process_ext::Process::open(
-                std::process::id(),
-                windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
-                false,
-            )
-            .unwrap(),
-        );
-        let mut matches = HashMap::new();
-        matches.entry(process.pid).or_insert(Rc::clone(&process));
-        matches.entry(process.pid).or_insert(Rc::clone(&process));
-        let mut calls = 0;
-        let results = describe_matches(matches, |_| {
-            calls += 1;
-            anyhow::bail!("process exited");
+    fn neither_scan_mode_reports_the_scanner_itself() {
+        let path = std::env::current_exe().unwrap();
+        let _held = std::fs::File::open(&path).unwrap();
+        let mut holder = spawn_file_holder(&path);
+        let holder_pid = holder.id();
+        let scans = [false, true].map(|kill| {
+            let cli = Cli {
+                path: path.clone(),
+                kill,
+            };
+            scan_target(&cli, &mut handle_ext::ScanSession::default(), "scan")
         });
-        assert_eq!(calls, 1);
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[&process.pid].path, PathBuf::from("unknown"));
-        assert!(Rc::ptr_eq(&process, &results[&process.pid].process));
+        holder.wait().unwrap();
+
+        // A partial scan can still distinguish the two holders of this image.
+        for scan in scans {
+            let result = scan.unwrap();
+            let mode = result.target.scan_mode();
+            assert!(
+                result.processes.contains_key(&holder_pid),
+                "{mode:?} missed the holder"
+            );
+            assert!(
+                !result.processes.contains_key(&std::process::id()),
+                "{mode:?} reported the scanner"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_status_reflects_completeness() {
+        assert_eq!(scan_status(false), ExitCode::SUCCESS);
+        assert_eq!(scan_status(true), ExitCode::from(2));
+    }
+
+    #[test]
+    fn display_sorts_by_pid_and_keeps_matches_without_query_rights() {
+        use windows::Win32::System::Threading::{
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        let path = std::env::current_exe().unwrap();
+        let pid = std::process::id();
+        let open = |rights| {
+            Rc::new(process_ext::Process::open(pid, rights, path_ext::ScanMode::ReadOnly).unwrap())
+        };
+        let limited = open(PROCESS_SYNCHRONIZE);
+        let readable = open(PROCESS_QUERY_LIMITED_INFORMATION);
+        let expected = readable.image_path().unwrap();
+        let scan = ScanResult {
+            target: path_ext::Target::open(&path).unwrap(),
+            processes: HashMap::from([(42, Rc::clone(&limited)), (7, readable)]),
+            timed_out: false,
+            skipped_blocked: false,
+            unverified: false,
+            partial: false,
+        };
+        process_ext::IMAGE_PATH_CALLS.set(0);
+        let (rows, _) = scan.display_rows(Instant::now());
+        assert_eq!(process_ext::IMAGE_PATH_CALLS.get(), 2);
+        assert!(Rc::ptr_eq(&scan.processes[&42], &limited));
+        assert_eq!(rows, [(7, expected), (42, PathBuf::from("unknown"))]);
+    }
+
+    #[test]
+    fn confirmation_keeps_matching_processes_without_querying_image_paths() {
+        let path = std::env::current_exe().unwrap();
+        let mut child = spawn_file_holder(&path);
+        let cli = Cli { path, kill: true };
+        let mut session = handle_ext::ScanSession::default();
+        process_ext::IMAGE_PATH_CALLS.set(0);
+        let initial = scan_target(&cli, &mut session, "scan").unwrap();
+        assert_eq!(process_ext::IMAGE_PATH_CALLS.get(), 0);
+        initial.print_results(Instant::now());
+        let count = process_ext::IMAGE_PATH_CALLS.get();
+        assert_eq!(count, initial.processes.len());
+        let fresh = scan_target(&cli, &mut session, "confirmation").unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(initial.processes[&pid].same_identity(&fresh.processes[&pid]));
+        assert_eq!(process_ext::IMAGE_PATH_CALLS.get(), count);
     }
 
     #[test]
@@ -377,8 +443,6 @@ mod tests {
                 expected
             );
         }
-        assert_eq!(scan_status(false), std::process::ExitCode::SUCCESS);
-        assert_eq!(scan_status(true), std::process::ExitCode::from(2));
     }
 
     #[test]
@@ -399,29 +463,40 @@ mod tests {
 }
 
 #[test]
-fn individual_timeouts_only_warn_for_empty_completed_scans() {
+fn individual_gaps_only_warn_for_empty_completed_scans() {
     let path = std::env::current_exe().unwrap();
     let mut scan = ScanResult {
         target: path_ext::Target::open(path).unwrap(),
         timed_out: false,
+        skipped_blocked: false,
         partial: false,
         unverified: false,
         processes: HashMap::new(),
     };
-    assert!(!scan.should_warn_timeout());
+    assert!(scan.check_warning().is_none());
+    scan.skipped_blocked = true;
+    assert!(scan.check_warning().unwrap().contains("skipped"));
+    assert_eq!(scan_status(scan.partial), ExitCode::SUCCESS);
+    scan.skipped_blocked = false;
     scan.timed_out = true;
-    assert!(scan.should_warn_timeout());
+    assert_eq!(scan.check_warning(), Some("Some checks timed out."));
+    scan.skipped_blocked = true;
+    assert!(
+        scan.check_warning()
+            .unwrap()
+            .contains("timed out or were skipped")
+    );
     scan.partial = true;
-    assert!(!scan.should_warn_timeout());
+    assert!(scan.check_warning().is_none());
 
     scan.partial = false;
     let pid = std::process::id();
     let process = process_ext::Process::open(
         pid,
         windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
-        false,
+        path_ext::ScanMode::ReadOnly,
     )
     .unwrap();
-    scan.processes = describe_matches(HashMap::from([(pid, Rc::new(process))]), |p| p.image_path());
-    assert!(!scan.should_warn_timeout());
+    scan.processes.insert(pid, Rc::new(process));
+    assert!(scan.check_warning().is_none());
 }

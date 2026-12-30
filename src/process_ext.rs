@@ -26,7 +26,10 @@ use windows::{
     core::{Error, Owned, PWSTR},
 };
 
-use crate::{path_ext::Target, wide_query};
+use crate::{
+    path_ext::{ScanMode, Target},
+    string_ext,
+};
 #[cfg(test)]
 use windows::Win32::System::ProcessStatus::GetModuleFileNameExW;
 
@@ -36,8 +39,12 @@ use windows::Win32::System::ProcessStatus::GetModuleFileNameExW;
 pub struct Process {
     pub pid: u32,
     handle: Owned<HANDLE>,
-    #[cfg(any(feature = "cli", test))]
     can_terminate: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static IMAGE_PATH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Process {
@@ -49,38 +56,48 @@ impl Process {
         Self {
             pid,
             handle: unsafe { Owned::new(HANDLE(handle.into_raw_handle())) },
-            #[cfg(any(feature = "cli", test))]
             can_terminate: false,
         }
     }
+
+    /// Falls back to the base scan rights if Windows denies termination access.
     pub fn open(
         pid: u32,
         rights: PROCESS_ACCESS_RIGHTS,
-        kill: bool,
+        mode: ScanMode,
     ) -> windows::core::Result<Self> {
-        let opened = if kill {
-            unsafe { OpenProcess(rights | PROCESS_TERMINATE, false, pid) }.ok()
+        Self::open_with(pid, rights, mode, |access| {
+            // SAFETY: a successful call returns a new handle transferred to its sole owner.
+            unsafe { OpenProcess(access, false, pid).map(|raw| Owned::new(raw)) }
+        })
+    }
+
+    /// Records termination access only if the request including that right succeeds.
+    fn open_with(
+        pid: u32,
+        rights: PROCESS_ACCESS_RIGHTS,
+        mode: ScanMode,
+        mut open: impl FnMut(PROCESS_ACCESS_RIGHTS) -> windows::core::Result<Owned<HANDLE>>,
+    ) -> windows::core::Result<Self> {
+        let opened = if mode.requests_termination_access() {
+            open(rights | PROCESS_TERMINATE).ok()
         } else {
             None
         };
-        #[cfg(any(feature = "cli", test))]
         let can_terminate = opened.is_some();
-        let raw = match opened {
+        let handle = match opened {
             Some(handle) => handle,
-            None => unsafe { OpenProcess(rights, false, pid) }?,
+            None => open(rights)?,
         };
-        // SAFETY: only a freshly returned handle is transferred into its sole owner.
         Ok(Self {
             pid,
-            handle: unsafe { Owned::new(raw) },
-            #[cfg(any(feature = "cli", test))]
+            handle,
             can_terminate,
         })
     }
 
     /// Compare the retained process objects across scans. Windows may reuse a PID
     /// while the user is deciding whether to proceed.
-    #[cfg(any(feature = "cli", test))]
     pub fn same_identity(&self, other: &Self) -> bool {
         // SAFETY: both owning process handles remain live through the comparison.
         unsafe {
@@ -102,7 +119,9 @@ impl Process {
     }
 
     pub fn image_path(&self) -> anyhow::Result<PathBuf> {
-        let units = wide_query::query(|buffer| {
+        #[cfg(test)]
+        IMAGE_PATH_CALLS.set(IMAGE_PATH_CALLS.get() + 1);
+        let units = string_ext::query_utf16(|buffer| {
             let mut length = buffer.len() as u32;
             // SAFETY: retained process handle and writable UTF-16 buffer are live.
             match unsafe {
@@ -121,7 +140,6 @@ impl Process {
         Ok(PathBuf::from(OsString::from_wide(&units)))
     }
 
-    #[cfg(any(feature = "cli", test))]
     pub fn terminate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.can_terminate,
@@ -133,18 +151,22 @@ impl Process {
         Ok(())
     }
 }
+/// Checks loaded modules in processes not excluded by the caller.
 pub fn scan_process_modules(
     target: &Target,
-    already_matched: &HashSet<u32>,
-    kill: bool,
+    excluded_pids: &HashSet<u32>,
 ) -> anyhow::Result<Vec<Rc<Process>>> {
     let mut processes = Vec::new();
     for entry in process_snapshot()? {
         let pid = entry.th32ProcessID;
-        if pid == 0 || already_matched.contains(&pid) {
+        if pid == 0 || excluded_pids.contains(&pid) {
             continue;
         }
-        let process = match Process::open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, kill) {
+        let process = match Process::open(
+            pid,
+            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+            target.scan_mode(),
+        ) {
             Ok(process) => Rc::new(process),
             Err(_) => continue,
         };
@@ -204,26 +226,23 @@ fn enum_process_modules(
         Ok(needed as usize)
     })
     .context("EnumProcessModules failed")?;
-    Ok(collect_module_paths(
+    Ok(any_module_matches(
         modules,
         |module| mapped_module_path(&process.handle, module),
         matches,
     ))
 }
 
-fn collect_module_paths(
+/// Returns true on the first matching module path.
+/// Skips modules whose paths cannot be queried.
+fn any_module_matches(
     modules: impl IntoIterator<Item = HMODULE>,
-    mut query: impl FnMut(HMODULE) -> anyhow::Result<PathBuf>,
+    mut query_path: impl FnMut(HMODULE) -> anyhow::Result<PathBuf>,
     mut matches: impl FnMut(&Path) -> bool,
 ) -> bool {
-    for module in modules {
-        if let Ok(path) = query(module)
-            && matches(&path)
-        {
-            return true;
-        }
-    }
-    false
+    modules
+        .into_iter()
+        .any(|module| query_path(module).is_ok_and(|path| matches(&path)))
 }
 
 fn query_modules(
@@ -257,7 +276,7 @@ fn query_modules(
 }
 /// Ask for the existing mapping's name; never reopen a foreign loader path.
 fn mapped_module_path(process: &Owned<HANDLE>, module: HMODULE) -> anyhow::Result<PathBuf> {
-    let buffer = wide_query::query(|buffer| {
+    let buffer = string_ext::query_utf16(|buffer| {
         // SAFETY: the process handle is live; the API queries the remote address,
         // rather than dereferencing it in this process. The output slice is valid.
         let length = unsafe { GetMappedFileNameW(**process, module.0, buffer) } as usize;
@@ -290,13 +309,15 @@ fn mapped_module_path(process: &Owned<HANDLE>, module: HMODULE) -> anyhow::Resul
 }
 
 #[cfg(test)]
-fn get_module_name(
-    safe_process_handle: &Owned<HANDLE>,
+/// Returns the full file path reported by the loader for a module or,
+/// when no module is supplied, the process executable.
+fn module_file_path(
+    process_handle: &Owned<HANDLE>,
     module: Option<HMODULE>,
 ) -> anyhow::Result<PathBuf> {
-    let buffer = wide_query::query(|buffer| {
+    let buffer = string_ext::query_utf16(|buffer| {
         let length =
-            unsafe { GetModuleFileNameExW(Some(**safe_process_handle), module, buffer) } as usize;
+            unsafe { GetModuleFileNameExW(Some(**process_handle), module, buffer) } as usize;
         if length == 0 {
             return Err(Error::from_thread().into());
         }
@@ -312,48 +333,39 @@ mod tests {
     use windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
 
     #[test]
-    fn mapped_dll_path_is_complete_after_multiple_real_buffer_retries() {
+    fn mapped_dll_path_is_complete_after_multiple_real_buffer_retries() -> anyhow::Result<()> {
         use std::os::windows::ffi::OsStrExt;
         use windows::{Win32::System::LibraryLoader::LoadLibraryW, core::HSTRING};
-        struct TestTree(PathBuf);
-        impl Drop for TestTree {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let root =
-            std::env::temp_dir().join(format!("locksmith-long-module-{}", std::process::id()));
-        // Ownership of cleanup begins only after creating a new, dedicated directory.
-        std::fs::create_dir(&root).unwrap();
-        let tree = TestTree(root);
-        let mut directory = tree.0.canonicalize().unwrap();
+        let dir = tempfile::tempdir()?;
+        let mut directory = dir.path().canonicalize()?;
         for index in 0..9 {
             directory.push(format!("层级{index}-{}", "目录".repeat(35)));
-            std::fs::create_dir(&directory).unwrap();
+            std::fs::create_dir(&directory)?;
         }
         let dll = directory.join(format!("locksmith-test-{}.dll", std::process::id()));
-        let source = PathBuf::from(std::env::var_os("WINDIR").unwrap())
+        let source = PathBuf::from(std::env::var_os("WINDIR").expect("WINDIR must be set"))
             .join("System32")
             .join("version.dll");
         // Load only a trusted local Windows DLL copied into our isolated test tree.
-        std::fs::copy(source, &dll).unwrap();
-        let raw = unsafe { LoadLibraryW(&HSTRING::from(dll.as_path())) }.unwrap();
+        std::fs::copy(source, &dll)?;
+        let raw = unsafe { LoadLibraryW(&HSTRING::from(dll.as_path())) }?;
         // SAFETY: LoadLibraryW returned a new reference, released by Owned<HMODULE>.
         let module = unsafe { Owned::new(raw) };
         let process = Process::open(
             std::process::id(),
             PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
-            false,
-        )
-        .unwrap();
-        let mapped = mapped_module_path(&process.handle, *module).unwrap();
+            ScanMode::ReadOnly,
+        )?;
+        let mapped = mapped_module_path(&process.handle, *module)?;
         assert!(mapped.as_os_str().encode_wide().count() > 520);
-        let target = Target::open(&dll).unwrap();
+        let target = Target::open(&dll)?;
         assert!(target.matches(&mapped));
-        let scan = enum_process_modules(&process, |path| target.matches(path)).unwrap();
+        let scan = enum_process_modules(&process, |path| target.matches(path))?;
         assert!(scan);
         drop(target);
         drop(module);
+        dir.close()?;
+        Ok(())
     }
 
     #[test]
@@ -363,7 +375,7 @@ mod tests {
             HMODULE(std::ptr::without_provenance_mut(42)),
         ];
         let mut queried = Vec::new();
-        let scan = collect_module_paths(
+        let scan = any_module_matches(
             modules,
             |module| {
                 queried.push(module.0 as usize);
@@ -400,8 +412,14 @@ mod tests {
                 .spawn()
                 .unwrap(),
         );
-        let mut process =
-            Process::open(child.0.id(), PROCESS_QUERY_LIMITED_INFORMATION, true).unwrap();
+        let mut target = Target::open(std::env::current_exe().unwrap()).unwrap();
+        target.prepare_for_termination().unwrap();
+        let mut process = Process::open(
+            child.0.id(),
+            PROCESS_QUERY_LIMITED_INFORMATION,
+            target.scan_mode(),
+        )
+        .unwrap();
         assert_eq!(
             process
                 .image_path()
@@ -426,7 +444,7 @@ mod tests {
             HMODULE(std::ptr::without_provenance_mut(2)),
             HMODULE(std::ptr::without_provenance_mut(3)),
         ];
-        let scan = collect_module_paths(
+        let scan = any_module_matches(
             modules,
             |module| match module.0 as usize {
                 2 => anyhow::bail!("module unloaded"),
@@ -435,6 +453,30 @@ mod tests {
             |path| path == Path::new("module3.dll"),
         );
         assert!(scan);
+    }
+
+    #[test]
+    fn empty_module_list_never_queries_a_path() {
+        assert!(!any_module_matches(
+            [],
+            |_| panic!("unexpected path query"),
+            |_| panic!("unexpected path comparison"),
+        ));
+    }
+
+    #[test]
+    fn nonmatching_module_paths_return_false_after_checking_all_modules() {
+        let mut checked = 0;
+        let matched = any_module_matches(
+            [HMODULE::default(); 2],
+            |_| Ok(PathBuf::from("other.dll")),
+            |path| {
+                checked += 1;
+                path == Path::new("target.dll")
+            },
+        );
+        assert!(!matched);
+        assert_eq!(checked, 2);
     }
 
     #[test]
@@ -523,7 +565,7 @@ mod tests {
         let modules = &modules[..needed as usize / std::mem::size_of::<HMODULE>()];
         assert!(modules.len() >= 2);
         for &module in modules.iter().take(2) {
-            let loader_path = get_module_name(&process, Some(module)).unwrap();
+            let loader_path = module_file_path(&process, Some(module)).unwrap();
             // This control explicitly opens our own known executable/DLL, not a foreign path.
             let expected = crate::path_ext::win32_path_to_nt_path(loader_path).unwrap();
             assert_eq!(mapped_module_path(&process, module).unwrap(), expected);
@@ -539,7 +581,7 @@ mod tests {
     #[test]
     fn live_module_scan_finds_this_executable() {
         let target = Target::open(std::env::current_exe().unwrap()).unwrap();
-        let scan = scan_process_modules(&target, &HashSet::new(), false).unwrap();
+        let scan = scan_process_modules(&target, &HashSet::new()).unwrap();
         assert!(scan.iter().any(|process| process.pid == std::process::id()));
     }
 }
@@ -550,14 +592,44 @@ mod identity_tests {
     use windows::Win32::System::Threading::{
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
+
+    #[test]
+    fn read_only_skips_termination_access_and_denial_falls_back_to_query_rights() {
+        let pid = std::process::id();
+        let rights = PROCESS_QUERY_LIMITED_INFORMATION;
+        let mut target = Target::open(std::env::current_exe().unwrap()).unwrap();
+        let read_only = target.scan_mode();
+        target.prepare_for_termination().unwrap();
+        for (mode, expected) in [
+            (read_only, vec![rights]),
+            (target.scan_mode(), vec![rights | PROCESS_TERMINATE, rights]),
+        ] {
+            let mut attempts = Vec::new();
+            let process = Process::open_with(pid, rights, mode, |access| {
+                attempts.push(access);
+                if access != rights {
+                    return Err(Error::from_hresult(
+                        windows::Win32::Foundation::E_ACCESSDENIED,
+                    ));
+                }
+                // SAFETY: only query rights are requested and the fresh handle has one owner.
+                unsafe { OpenProcess(access, false, pid).map(|raw| Owned::new(raw)) }
+            })
+            .unwrap();
+            assert_eq!(attempts, expected);
+            assert!(!process.can_terminate);
+            assert!(process.image_path().is_ok());
+        }
+    }
     #[test]
     fn read_only_identity_cannot_terminate_and_needs_synchronize() {
         let pid = std::process::id();
-        let limited = Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION, false).unwrap();
+        let limited =
+            Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION, ScanMode::ReadOnly).unwrap();
         let retained = Process::open(
             pid,
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            false,
+            ScanMode::ReadOnly,
         )
         .unwrap();
         assert!(limited.same_identity(&retained));
@@ -569,6 +641,8 @@ mod identity_tests {
         };
         assert!(!Process::is_running(&duplicate(&limited)));
         assert!(Process::is_running(&duplicate(&retained)));
+        let supplemental = Process::from_read_only(pid, duplicate(&retained));
+        assert!(!supplemental.can_terminate);
         assert!(!limited.can_terminate);
 
         assert!(!retained.can_terminate);

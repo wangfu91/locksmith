@@ -1,6 +1,6 @@
 # Locksmith 🔒 [![Crates.io](https://img.shields.io/crates/v/win-locksmith.svg)](https://crates.io/crates/win-locksmith) [![Downloads](https://img.shields.io/crates/d/win-locksmith.svg)](https://crates.io/crates/win-locksmith) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A Windows CLI and Rust library that identify processes using a file or directory, helping you investigate why it cannot be deleted or modified.
+A Windows CLI that identifies processes using a file or directory, helping you investigate why it cannot be deleted or modified.
 
 ## ✨ Features
 
@@ -22,83 +22,6 @@ Or install with Cargo, which requires [Rust and Cargo](https://www.rust-lang.org
 ```sh
 cargo install win-locksmith
 ```
-
-## Rust library
-
-Starting with [0.2.0](CHANGELOG.md), Windows applications can call the
-read-only scanner directly. For library-only use, disable the default
-`cli` feature to skip `clap` and `colored`.
-
-```toml
-[dependencies]
-win-locksmith = { version = "0.2", default-features = false }
-```
-
-The API also works with the default features enabled. This keeps
-`cargo install win-locksmith` working for CLI users.
-
-```toml
-[dependencies]
-win-locksmith = "0.2"
-```
-
-```rust
-use std::io::ErrorKind;
-use win_locksmith::{scan, ScanError};
-
-fn main() -> Result<(), ScanError> {
-    let report = match scan(r"C:\work\report.txt") {
-        Ok(report) => report,
-        Err(ScanError::Target { source, .. }) if source.kind() == ErrorKind::NotFound => {
-            eprintln!("The file no longer exists");
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-
-    for process in &report.processes {
-        let name = process.name().unwrap_or_default().to_string_lossy();
-        println!("{} {name}", process.pid);
-    }
-    if report.has_warnings() {
-        eprintln!("Some processes may be missing");
-    }
-    Ok(())
-}
-```
-
-Run the [standalone example](examples/scan.rs) from this checkout on Windows.
-
-```powershell
-cargo run --no-default-features --example scan -- "C:\work\report.txt"
-```
-
-### Interpreting a scan
-
-| Result | Meaning |
-| --- | --- |
-| `ScanError::InvalidPath` | The path is empty or contains a NUL character. |
-| `ScanError::Target` | The file or directory could not be opened or resolved. Inspect `source.kind()` or `source.raw_os_error()`. |
-| `ScanError::ScanFailed` | Both discovery stages failed. Inspect `handles` and `modules` separately. |
-| `Ok(report)` | Check `report.has_warnings()` before interpreting an empty list. A single failed stage preserves matches from the other stage. |
-
-`has_warnings()` covers incomplete scans and individual timeouts. A timeout
-can occur even when enumeration finishes. If `host_handles_skipped` is set,
-a PID lookup was active or the scanner could not get a stable snapshot
-after one retry.
-The process name borrows the file name from `image_path`, including the
-extension. Both are optional. Windows can reuse PIDs after a process exits.
-
-The blocking API scans a file or a directory and its descendants. It returns
-owned observations and never prompts or requests termination. A PID does
-not prove that a process prevents deletion. Access restrictions and races
-can hide matches even when a scan finishes.
-
-Concurrent calls serialize within one library instance. Run scans off the UI
-thread. An individual timeout can leave a worker holding a duplicate handle
-until Windows returns. If all worker slots are occupied, handle scanning stops
-and the report is incomplete. See [worker lifetime](docs/architecture.md#embedded-scans)
-before polling from a long-running application.
 
 ## 🚀 Usage
 
@@ -122,15 +45,22 @@ Options:
 
 ### Reading the results
 
-Locksmith lists the processes it can identify. It may miss processes that exit during the scan, cannot be accessed, or have pending I/O. A directory scan can miss a process whose only open handle is stalled on a child path.
+Locksmith lists other processes using the path. It excludes its own process,
+including its executable, loaded DLLs and temporary handles. Other instances
+of Locksmith can still appear. A scan can miss processes that exit, cannot
+be accessed or have pending I/O. For example, a directory scan can miss a
+process whose only open handle is stalled on a child path.
 
-- If Locksmith finds a match, individual timeouts stay silent.
-- If no match is found and a check timed out, Locksmith warns that the path may still be in use.
+- If Locksmith finds a match, individual timeouts and skipped blocked checks stay silent.
+- If no match is found and a check timed out or was skipped due to a pending query, Locksmith warns that the path may still be in use.
 - If scanning stops early or a scan method fails, Locksmith warns even when it found matches. Warnings go to stderr.
 
 ### Using `--kill`
 
-Locksmith scans again after you confirm. It only terminates processes from the original list that still match. It checks the process and target identities and requires exact path casing. If confirmation cannot complete, it cancels termination. A process can still release a file between the last check and termination.
+Locksmith scans again after you confirm. It only terminates processes from the original list that still match. It checks the process and target identities and requires exact path casing. A skipped handle provides no evidence for termination. If an original candidate
+cannot be confirmed, it is left running and the command reports a failure
+(exit code `1`). Other verified candidates remain eligible. An incomplete
+confirmation scan cancels all termination (exit code `2`). A process can still release a file between the last check and termination.
 
 Ordinary scans work on NTFS, ReFS, FAT32 and exFAT. Termination requires a reliable 128-bit file ID. If unavailable, as on many FAT32 and exFAT volumes, `--kill` exits before prompting.
 
@@ -138,7 +68,7 @@ Ordinary scans work on NTFS, ReFS, FAT32 and exFAT. Termination requires a relia
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Scan completed, even if you cancelled termination. Individual timeouts may have occurred. |
+| `0` | Scan completed, even if you cancelled termination. Individual checks may have timed out or been skipped. |
 | `1` | Operation failed. |
 | `2` | Scan incomplete, candidate identity unverifiable, or invalid arguments. Cancelling termination after an incomplete scan still returns `2`. |
 

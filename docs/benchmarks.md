@@ -32,6 +32,49 @@ stops the run. Check the counts of incomplete scans (`exit_2`) and warnings
 before comparing medians. Resource columns are blank without sampling.
 Use the same driver and options for both binaries when comparing revisions.
 
+## CLI-only comparison
+
+We compared the CLI from `d35aad7` with the CLI-only build at `d2d3844`
+on Windows 11 Pro (build 26300), NTFS, x64 MSVC and Rust 1.100.1. Both
+used `cargo build --release --locked`. In a separate run of the standard
+driver with `--resources`, both revisions returned the expected PID sets
+in all 35 timed scans, with the same warning and exit counts. Sampled peaks
+across workloads were 20 threads in both builds, 328 and 326 handles, and
+8.53 and 8.86 MiB of private memory, respectively.
+
+For the timing comparison we ran both executables on the same live fixture
+in each pair. We used the driver's `measure` function without sampling,
+discarded a warm-up per executable per workload and alternated which build
+ran first. The extra 5,000 descriptors belonged to a separate process so
+that matching the holder could not skip that work. Keep that helper alive
+for all pairs, then close its descriptors before starting the watch cases.
+The hard-link case kept the same watches pending over all pairs. Each time
+includes process startup, the scan and collection of output.
+
+| Workload | Pairs | Before median (ms) | CLI-only median (ms) |
+| --- | ---: | ---: | ---: |
+| Held file | 80 | 126.4 | 126.5 |
+| Held file, 5,000 descriptors in another process | 224 | 154.6 | 155.1 |
+| Watched directory, 1 watch | 10 | 362.4 | 363.4 |
+| Watched directory, 100 watches | 10 | 361.9 | 356.2 |
+| Held file, 1 unrelated watch | 10 | 361.1 | 361.1 |
+| Held file, 100 unrelated watches | 4 | 3,434.1 | 3,438.1 |
+| File opened after 100 watches, two hard-link names | 8 | 331.0 | 330.9 |
+| Directory after releasing the watches | 8 | 127.5 | 127.5 |
+
+All 354 pairs returned the expected PID sets. Only the four pairs with
+100 unrelated watches warned and exited with code 2. Both builds still
+found the holder in each of those scans. The [CLI tests](../tests/cli.rs)
+cover the deliberate change when scanning the executable itself.
+
+For a held file, the nearest-rank p95 was 128.5 ms in both builds. With
+5,000 extra descriptors, it was 157.9 and 158.3 ms across three runs of
+32, 64 and 128 pairs. The first two runs had a larger p95 difference
+(6.5 and 3.0 ms), which did not recur in the last run. The overall median
+increased by about 0.3% in that workload. The smaller watch samples are
+useful for spotting large regressions, but provide little evidence about
+tail latency.
+
 ## Release build at `ee67177`
 
 Windows 11 Pro, x64 MSVC, NTFS, Rust 1.100.1. The binary was built from a
@@ -119,8 +162,9 @@ python tests/kill_revalidation.py $exe
 python tests/filesystems.py $exe $env:TEMP --strict
 ```
 
-- [Stalled handles](../tests/stalled_handles.py) checks timeouts, hard links
-  and the prompt when the budget is exhausted. It never answers yes.
+- [Stalled handles](../tests/stalled_handles.py) checks aliases of a stalled
+  watch, hard links, timeouts and prompt suppression when the budget is
+  exhausted. It never answers yes.
 - [Revalidation](../tests/kill_revalidation.py) tests cancellation, changes
   during confirmation and the shared budget. Add `--case-sensitive` to try
   enabling case sensitivity in a fresh temporary directory using `fsutil`.
@@ -131,3 +175,9 @@ python tests/filesystems.py $exe $env:TEMP --strict
 
 The last two drivers can terminate a disposable Python child. They send
 confirmation only when the displayed list contains exactly that child's PID.
+
+Run `python -B tests/test_kill_revalidation.py` to check the driver itself.
+It uses disposable Python processes and a simulated scanner to test missing
+or invalid replies, startup failures, prompt timeouts and cleanup. Each
+fixture response has a separate deadline. The test runner also limits the
+whole suite to 45 seconds. No installed CLI or extra packages are required.
