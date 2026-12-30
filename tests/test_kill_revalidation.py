@@ -1,5 +1,6 @@
 """Run on Windows with python -B tests/test_kill_revalidation.py."""
 
+import os
 import subprocess
 import sys
 import threading
@@ -37,6 +38,9 @@ class RevalidationTests(unittest.TestCase):
                 candidate = f"pid: {pid if fault != 'wrong_pid' else 0}\nname: fixture\npath: fixture\n\n"
                 extra = {"extra": "pid: 0\n", "prefixed": "[2] pid: 0\n"}.get(fault, "")
                 warning = "WARNING: Forcefully terminating these processes can cause data loss."
+                env = kwargs.get("env", os.environ)
+                if env.get("CLICOLOR_FORCE") == "1":
+                    warning = f"\x1b[33m{warning}\x1b[0m"
                 output = header + candidate + extra + warning
                 script = f"print({output!r}); input('Proceed with termination? (y/N): ')"
                 if fault == "prompt":
@@ -83,6 +87,12 @@ class RevalidationTests(unittest.TestCase):
 
     def test_cancel(self):
         self.exercise("cancel")
+
+    def test_prompt_ignores_forced_color_in_parent(self):
+        with patch.dict(os.environ, CLICOLOR_FORCE="1", NO_COLOR="0"):
+            self.exercise("cancel")
+            self.assertEqual(os.environ["CLICOLOR_FORCE"], "1")
+            self.assertEqual(os.environ["NO_COLOR"], "0")
 
     def test_silent_fixtures(self):
         for case, fault, response in [

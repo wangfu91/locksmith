@@ -128,6 +128,8 @@ def exercise(executable, case, root=None):
         scanner = subprocess.Popen(
             [executable, str(target), "--kill"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            # Keep the confirmation prompt plain for strict candidate verification.
+            env={**os.environ, "CLICOLOR_FORCE": "0", "NO_COLOR": "1"},
         )
         stack.callback(cleanup, scanner)
         expired = threading.Event()
