@@ -19,42 +19,72 @@ jobs:
     timeout-minutes: 20
 
     steps:
-    - uses: actions/checkout@v7
-      with:
-        persist-credentials: false
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        components: clippy, rustfmt
-    - name: Check formatting
-      run: cargo fmt --all -- --check
-    - name: Build
-      run: cargo build --locked --verbose
-    - name: Strict Clippy
-      run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-    - name: Run tests
-      run: cargo test --workspace --all-targets --all-features --locked --verbose
-    - name: Build documentation including private items
-      run: cargo doc --locked --no-deps --document-private-items
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Build
+        run: cargo build --locked --verbose
+
+      - name: Strict Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace --all-targets --all-features --locked --verbose
+
+      - name: Build documentation including private items
+        run: cargo doc --locked --no-deps --document-private-items
 
   windows-integration:
     name: Windows integration tests
     runs-on: windows-latest
     timeout-minutes: 15
+
     steps:
-    - uses: actions/checkout@v7
-      with:
-        persist-credentials: false
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-    - uses: actions/setup-python@v6
-      with:
-        python-version: "3.12"
-    - name: Build CLI
-      run: cargo build --locked --bin locksmith
-    - name: Test revalidation driver
-      run: python -B tests/test_kill_revalidation.py
-    - name: Test stalled handles
-      run: python -B tests/stalled_handles.py target/debug/locksmith.exe
-    - name: Test termination revalidation
-      run: python -B tests/kill_revalidation.py target/debug/locksmith.exe
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Build CLI
+        run: cargo build --locked --bin locksmith
+
+      - name: Test revalidation driver
+        run: python -B tests/test_kill_revalidation.py
+
+      - name: Test stalled handles
+        run: python -B tests/stalled_handles.py target/debug/locksmith.exe
+
+      - name: Test termination revalidation
+        run: python -B tests/kill_revalidation.py target/debug/locksmith.exe
+
+  msix-packaging:
+    name: MSIX packaging tests
+    runs-on: windows-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test MSIX packaging
+        shell: pwsh
+        run: .\packaging\msix\Test-Build-Msix.ps1
