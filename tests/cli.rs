@@ -2,21 +2,6 @@
 
 use std::process::Command;
 
-struct TestTree(std::path::PathBuf);
-impl TestTree {
-    fn new(name: &str) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("locksmith-cli-{name}-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        Self(root)
-    }
-}
-impl Drop for TestTree {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn assert_found_this_process(result: &std::process::Output) {
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(0), "{stderr}");
@@ -31,13 +16,13 @@ fn assert_found_this_process(result: &std::process::Output) {
 }
 
 #[test]
-fn scans_long_native_file_names_and_their_parent_directory() {
+fn scans_long_native_file_names_and_their_parent_directory() -> anyhow::Result<()> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
-    let tree = TestTree::new("native-long");
-    let mut directory = tree.0.canonicalize().unwrap();
+    let dir = tempfile::tempdir()?;
+    let mut directory = dir.path().canonicalize()?;
     for index in 0..8 {
         directory.push(format!("目录{index}-{}", "路径".repeat(35)));
-        std::fs::create_dir(&directory).unwrap();
+        std::fs::create_dir(&directory)?;
     }
     let name: Vec<_> = "Ä-data-"
         .encode_utf16()
@@ -45,49 +30,54 @@ fn scans_long_native_file_names_and_their_parent_directory() {
         .chain(".txt".encode_utf16())
         .collect();
     let path = directory.join(OsString::from_wide(&name));
-    std::fs::write(&path, b"test").unwrap();
-    let held = std::fs::File::open(&path).unwrap();
+    std::fs::write(&path, b"test")?;
+    let held = std::fs::File::open(&path)?;
     for target in [&path, &directory] {
         let output = Command::new(env!("CARGO_BIN_EXE_locksmith"))
             .arg(target)
-            .output()
-            .unwrap();
+            .output()?;
         assert_found_this_process(&output);
     }
     drop(held);
+    dir.close()?;
+    Ok(())
 }
 
 #[test]
-fn cancelling_kill_keeps_the_file_owner_running() {
+fn cancelling_kill_keeps_the_file_owner_running() -> anyhow::Result<()> {
     use std::{io::Write, process::Stdio};
-    let tree = TestTree::new("cancel");
-    let path = tree.0.join("held.txt");
-    std::fs::write(&path, b"test").unwrap();
-    let held = std::fs::File::open(&path).unwrap();
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("held.txt");
+    std::fs::write(&path, b"test")?;
+    let held = std::fs::File::open(&path)?;
     let mut scanner = Command::new(env!("CARGO_BIN_EXE_locksmith"))
         .arg(&path)
         .arg("--kill")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    scanner.stdin.take().unwrap().write_all(b"n\n").unwrap();
-    let output = scanner.wait_with_output().unwrap();
+        .spawn()?;
+    scanner
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(b"n\n")?;
+    let output = scanner.wait_with_output()?;
     assert_found_this_process(&output);
     assert!(String::from_utf8_lossy(&output.stdout).contains("Operation cancelled by user"));
     drop(held);
+    dir.close()?;
+    Ok(())
 }
 
 #[test]
-fn missing_path_is_an_operational_failure() {
-    let tree = TestTree::new("missing");
-    let missing = tree.0.join("missing");
+fn missing_path_is_an_operational_failure() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let missing = dir.path().join("missing");
     for path in [missing.clone(), missing.join("child.txt")] {
         let result = Command::new(env!("CARGO_BIN_EXE_locksmith"))
             .arg(&path)
-            .output()
-            .unwrap();
+            .output()?;
         assert_eq!(result.status.code(), Some(1));
         assert!(result.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -96,13 +86,15 @@ fn missing_path_is_an_operational_failure() {
             "{stderr}"
         );
     }
+    dir.close()?;
+    Ok(())
 }
 
 #[test]
-fn invalid_names_and_opened_devices_are_not_missing_paths() {
-    let tree = TestTree::new("invalid");
+fn invalid_names_and_opened_devices_are_not_missing_paths() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
     for (path, message) in [
-        (tree.0.join("invalid|name"), "Failed to open target"),
+        (dir.path().join("invalid|name"), "Failed to open target"),
         (
             std::path::PathBuf::from(r"\\.\NUL"),
             "Target is not a disk file or directory",
@@ -110,8 +102,7 @@ fn invalid_names_and_opened_devices_are_not_missing_paths() {
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_locksmith"))
             .arg(&path)
-            .output()
-            .unwrap();
+            .output()?;
         assert_eq!(result.status.code(), Some(1));
         assert!(result.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -120,6 +111,8 @@ fn invalid_names_and_opened_devices_are_not_missing_paths() {
             "{stderr}"
         );
     }
+    dir.close()?;
+    Ok(())
 }
 
 #[test]

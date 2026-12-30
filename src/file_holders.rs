@@ -312,57 +312,54 @@ mod tests {
     }
 
     #[test]
-    fn detects_missing_or_replaced_target() {
-        let root = std::env::temp_dir().join(format!("locksmith-rename-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        let a = root.join("a");
-        let b = root.join("b");
-        std::fs::write(&a, []).unwrap();
-        let mut original = Target::open(&a).unwrap();
+    fn detects_missing_or_replaced_target() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let original_path = dir.path().join("a");
+        let renamed_path = dir.path().join("b");
+        std::fs::write(&original_path, [])?;
+        let mut original = Target::open(&original_path)?;
         let can_kill = original.prepare_for_termination().is_ok();
         let id = identity(original.handle(), Instant::now() + Duration::from_secs(3)).unwrap();
         assert_eq!(can_kill, matches!(id, Identity::Full(_)));
         let check = || {
             open_matching(
-                &a,
+                &original_path,
                 &id,
                 &original.nt_path,
                 Instant::now() + Duration::from_secs(3),
             )
             .is_some()
         };
-        assert!(open_matching(&a, &id, &original.nt_path, Instant::now()).is_none());
+        assert!(open_matching(&original_path, &id, &original.nt_path, Instant::now()).is_none());
         assert!(query(original.handle(), Instant::now()).is_none());
         assert!(check());
         assert_eq!(original.verify_path().is_ok(), can_kill);
         let mut calls = 0;
         let result = lookup_verified_holders(
-            std::fs::File::open(&a).unwrap().into(),
-            &a,
+            std::fs::File::open(&original_path)?.into(),
+            &original_path,
             &original.nt_path,
             Instant::now() + Duration::from_secs(5),
             |_, _| {
                 calls += 1;
                 if calls == 2 {
-                    std::fs::rename(&a, &b).unwrap();
-                    std::fs::write(&a, []).unwrap();
+                    std::fs::rename(&original_path, &renamed_path).unwrap();
+                    std::fs::write(&original_path, []).unwrap();
                 }
                 Some(HashSet::from([std::process::id()]))
             },
         );
         assert_eq!(calls, 2);
         assert!(result.is_none());
-        std::fs::remove_file(&a).unwrap();
+        std::fs::remove_file(&original_path)?;
         assert!(!check());
         assert!(original.verify_path().is_err());
-        std::fs::write(&a, []).unwrap();
+        std::fs::write(&original_path, [])?;
         assert!(!check());
         assert!(original.verify_path().is_err());
         drop(original);
-        for file in [a, b] {
-            std::fs::remove_file(file).unwrap();
-        }
-        std::fs::remove_dir(root).unwrap();
+        dir.close()?;
+        Ok(())
     }
     #[test]
     fn rejects_truncation_and_impossible_counts() {

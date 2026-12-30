@@ -1115,32 +1115,27 @@ mod tests {
     }
 
     #[test]
-    fn target_query_handle_is_excluded_but_other_own_file_handles_match() {
+    fn target_query_handle_is_excluded_but_other_own_file_handles_match() -> anyhow::Result<()> {
         let _guard = crate::workers::isolate_workers();
-        let path = std::env::temp_dir().join(format!(
-            "locksmith-handle-filter-{}.tmp",
-            std::process::id()
-        ));
-        std::fs::write(&path, b"test").unwrap();
-        let result = (|| {
-            let target = Target::open(&path)?;
-            let first = enum_handles(&target, &mut Budget::default());
-            if let Some(error) = first.error {
-                return Err(error);
-            }
-            assert!(!first.processes.contains_key(&std::process::id()));
-            let held = std::fs::File::open(&path)?;
-            let second = enum_handles(&target, &mut Budget::default());
-            if let Some(error) = second.error {
-                return Err(error);
-            }
-            assert!(second.processes.contains_key(&std::process::id()));
-            drop(held);
-            anyhow::Ok(())
-        })();
-        let cleanup = std::fs::remove_file(&path);
-        result.unwrap();
-        cleanup.unwrap();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("held.txt");
+        std::fs::write(&path, b"test")?;
+        let target = Target::open(&path)?;
+        let first = enum_handles(&target, &mut Budget::default());
+        if let Some(error) = first.error {
+            return Err(error);
+        }
+        assert!(!first.processes.contains_key(&std::process::id()));
+        let held = std::fs::File::open(&path)?;
+        let second = enum_handles(&target, &mut Budget::default());
+        if let Some(error) = second.error {
+            return Err(error);
+        }
+        assert!(second.processes.contains_key(&std::process::id()));
+        drop(held);
+        drop(target);
+        dir.close()?;
+        Ok(())
     }
 
     #[test]

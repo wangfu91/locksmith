@@ -308,55 +308,46 @@ mod tests {
     }
 
     #[test]
-    fn files_match_exact_paths_and_directories_include_descendants() {
-        let dir = std::env::temp_dir().join(format!("locksmith-target-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let file = dir.join("data.txt");
-        let result = (|| {
-            std::fs::write(&file, b"test")?;
-            let file_target = Target::open(&file)?;
-            let dir_target = Target::open(&dir)?;
-            assert!(file_target.matches(&file_target.nt_path));
-            assert!(!file_target.matches(file_target.nt_path.join("child")));
-            assert!(dir_target.matches(&file_target.nt_path));
-            assert!(dir_target.matches(&dir_target.nt_path));
-            let sibling = format!("{}-sibling", dir_target.nt_path.display());
-            assert!(!dir_target.matches(sibling));
-            anyhow::Ok(())
-        })();
-        let cleanup_file = std::fs::remove_file(&file);
-        let cleanup_dir = std::fs::remove_dir(&dir);
-        result.unwrap();
-        cleanup_file.unwrap();
-        cleanup_dir.unwrap();
+    fn files_match_exact_paths_and_directories_include_descendants() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("data.txt");
+        std::fs::write(&file, b"test")?;
+        let file_target = Target::open(&file)?;
+        let dir_target = Target::open(dir.path())?;
+        assert!(file_target.matches(&file_target.nt_path));
+        assert!(!file_target.matches(file_target.nt_path.join("child")));
+        assert!(dir_target.matches(&file_target.nt_path));
+        assert!(dir_target.matches(&dir_target.nt_path));
+        let sibling = format!("{}-sibling", dir_target.nt_path.display());
+        assert!(!dir_target.matches(sibling));
+        drop((file_target, dir_target));
+        dir.close()?;
+        Ok(())
     }
 
     #[test]
-    fn preserves_unpaired_utf16_in_paths_and_matching() {
-        let name: Vec<_> = format!("locksmith-native-{}-", std::process::id())
+    fn preserves_unpaired_utf16_in_paths_and_matching() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let name: Vec<_> = "locksmith-native-"
             .encode_utf16()
             .chain([0xd800])
             .chain(".tmp".encode_utf16())
             .collect();
-        let file = std::env::temp_dir().join(OsString::from_wide(&name));
-        let result = (|| {
-            let opened = std::fs::File::create(&file)?;
-            let native = win32_path_to_nt_path(&file)?;
-            let native_units: Vec<_> = native.as_os_str().encode_wide().collect();
-            assert!(native_units.ends_with(&name));
-            assert!(is_same_or_ancestor_of(&native, &native));
-            let mut altered = native_units.clone();
-            *altered.iter_mut().find(|unit| **unit == 0xd800).unwrap() = 0xfffd;
-            assert!(!is_same_or_ancestor_of(
-                &native,
-                OsString::from_wide(&altered)
-            ));
-            drop(opened);
-            anyhow::Ok(())
-        })();
-        let cleanup = std::fs::remove_file(&file);
-        result.unwrap();
-        cleanup.unwrap();
+        let file = dir.path().join(OsString::from_wide(&name));
+        let opened = std::fs::File::create(&file)?;
+        let native = win32_path_to_nt_path(&file)?;
+        let native_units: Vec<_> = native.as_os_str().encode_wide().collect();
+        assert!(native_units.ends_with(&name));
+        assert!(is_same_or_ancestor_of(&native, &native));
+        let mut altered = native_units.clone();
+        *altered.iter_mut().find(|unit| **unit == 0xd800).unwrap() = 0xfffd;
+        assert!(!is_same_or_ancestor_of(
+            &native,
+            OsString::from_wide(&altered)
+        ));
+        drop(opened);
+        dir.close()?;
+        Ok(())
     }
 
     #[test]

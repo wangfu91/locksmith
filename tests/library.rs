@@ -11,15 +11,9 @@ fn rejects_invalid_targets() {
 }
 
 #[test]
-fn missing_target_preserves_path_and_windows_error() {
-    let path = std::env::temp_dir().join(format!(
-        "locksmith-missing-{}-{}.tmp",
-        process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+fn missing_target_preserves_path_and_windows_error() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("missing");
     for (path, code) in [(path.clone(), 2), (path.join("child.txt"), 3)] {
         let error = scan(&path).unwrap_err();
         assert!(std::error::Error::source(&error).is_some());
@@ -35,6 +29,8 @@ fn missing_target_preserves_path_and_windows_error() {
             other => panic!("unexpected error: {other}"),
         }
     }
+    dir.close()?;
+    Ok(())
 }
 
 #[test]
@@ -47,9 +43,10 @@ fn public_results_are_owned_and_thread_safe() {
 }
 
 #[test]
-fn simultaneous_scans_distinguish_the_callers_file_from_internal_handles() {
-    let path = std::env::temp_dir().join(format!("locksmith-host-{}.tmp", process::id()));
-    let file = File::create_new(&path).unwrap();
+fn simultaneous_scans_distinguish_the_callers_file_from_internal_handles() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("held.txt");
+    let file = File::create_new(&path)?;
     let check = |held: bool| {
         thread::scope(|s| {
             let jobs: Vec<_> = (0..3).map(|_| s.spawn(|| scan(&path).unwrap())).collect();
@@ -74,5 +71,6 @@ fn simultaneous_scans_distinguish_the_callers_file_from_internal_handles() {
     check(true);
     drop(file);
     check(false);
-    std::fs::remove_file(path).unwrap();
+    dir.close()?;
+    Ok(())
 }

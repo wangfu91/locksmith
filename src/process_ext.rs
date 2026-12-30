@@ -339,48 +339,39 @@ mod tests {
     use windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
 
     #[test]
-    fn mapped_dll_path_is_complete_after_multiple_real_buffer_retries() {
+    fn mapped_dll_path_is_complete_after_multiple_real_buffer_retries() -> anyhow::Result<()> {
         use std::os::windows::ffi::OsStrExt;
         use windows::{Win32::System::LibraryLoader::LoadLibraryW, core::HSTRING};
-        struct TestTree(PathBuf);
-        impl Drop for TestTree {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let root =
-            std::env::temp_dir().join(format!("locksmith-long-module-{}", std::process::id()));
-        // Ownership of cleanup begins only after creating a new, dedicated directory.
-        std::fs::create_dir(&root).unwrap();
-        let tree = TestTree(root);
-        let mut directory = tree.0.canonicalize().unwrap();
+        let dir = tempfile::tempdir()?;
+        let mut directory = dir.path().canonicalize()?;
         for index in 0..9 {
             directory.push(format!("层级{index}-{}", "目录".repeat(35)));
-            std::fs::create_dir(&directory).unwrap();
+            std::fs::create_dir(&directory)?;
         }
         let dll = directory.join(format!("locksmith-test-{}.dll", std::process::id()));
-        let source = PathBuf::from(std::env::var_os("WINDIR").unwrap())
+        let source = PathBuf::from(std::env::var_os("WINDIR").expect("WINDIR must be set"))
             .join("System32")
             .join("version.dll");
         // Load only a trusted local Windows DLL copied into our isolated test tree.
-        std::fs::copy(source, &dll).unwrap();
-        let raw = unsafe { LoadLibraryW(&HSTRING::from(dll.as_path())) }.unwrap();
+        std::fs::copy(source, &dll)?;
+        let raw = unsafe { LoadLibraryW(&HSTRING::from(dll.as_path())) }?;
         // SAFETY: LoadLibraryW returned a new reference, released by Owned<HMODULE>.
         let module = unsafe { Owned::new(raw) };
         let process = Process::open(
             std::process::id(),
             PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
             ScanMode::ReadOnly,
-        )
-        .unwrap();
-        let mapped = mapped_module_path(&process.handle, *module).unwrap();
+        )?;
+        let mapped = mapped_module_path(&process.handle, *module)?;
         assert!(mapped.as_os_str().encode_wide().count() > 520);
-        let target = Target::open(&dll).unwrap();
+        let target = Target::open(&dll)?;
         assert!(target.matches(&mapped));
-        let scan = enum_process_modules(&process, |path| target.matches(path)).unwrap();
+        let scan = enum_process_modules(&process, |path| target.matches(path))?;
         assert!(scan);
         drop(target);
         drop(module);
+        dir.close()?;
+        Ok(())
     }
 
     #[test]
