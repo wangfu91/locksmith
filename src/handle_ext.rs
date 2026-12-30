@@ -85,81 +85,37 @@ impl HandleScan {
         self
     }
 
-    /// Charges only actual stalls. Skipping a known object costs no budget.
-    fn record_stall(&mut self, budget: &mut Budget) {
-        self.timeouts += 1;
-        budget.charge();
-    }
-}
-
-/// Tracks the single supplemental query allowed across both handle passes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum LookupPlan {
-    /// The first stall or skipped object can trigger a lookup.
-    Ready,
-    /// No slot was available. Retry once after releasing the idle worker.
-    Deferred,
-    /// No further lookup is allowed, including after a timeout or failure.
-    Done,
-}
-
-impl LookupPlan {
-    /// Never use PID-only evidence for termination or ambiguous hard links.
-    fn for_target(target: &Target) -> Self {
-        if target.scan_mode().allows_supplemental_lookup() && target.single_link {
-            Self::Ready
-        } else {
-            Self::Done
-        }
-    }
-
-    /// Only a reservation failure can defer a query. A timeout consumes one
-    /// stall from the same budget, including after the last handle batch.
-    fn attempt(
+    /// Only the first stall can trigger a lookup. A read-only CLI scan starts
+    /// with no pending objects, so a skipped alias always follows that stall.
+    /// Termination requires direct evidence and never uses PID-only matches.
+    fn record_stall(
         &mut self,
-        scan: &mut HandleScan,
         budget: &mut Budget,
+        target: &Target,
         lookup: impl FnOnce() -> Lookup,
     ) {
-        if *self == Self::Done || budget.exhausted() {
-            return;
-        }
-        let previous = std::mem::replace(self, Self::Done);
-        match lookup() {
-            Lookup::NoSlot if previous == Self::Ready => *self = Self::Deferred,
-            Lookup::NoSlot => {}
-            Lookup::TimedOut => {
-                budget.charge();
-                scan.lookup_timeout = true;
-                scan.interrupted |= budget.exhausted();
-            }
-            Lookup::Finished(processes) => {
-                for process in processes {
-                    scan.processes
-                        .entry(process.pid)
-                        .or_insert_with(|| Rc::new(process));
+        self.timeouts += 1;
+        budget.charge();
+        if self.timeouts == 1
+            && !budget.exhausted()
+            && target.scan_mode().allows_supplemental_lookup()
+            && target.single_link
+        {
+            match lookup() {
+                Lookup::TimedOut => {
+                    budget.charge();
+                    self.lookup_timeout = true;
+                }
+                Lookup::Finished(processes) => {
+                    for process in processes {
+                        self.processes
+                            .entry(process.pid)
+                            .or_insert_with(|| Rc::new(process));
+                    }
                 }
             }
         }
-    }
-
-    /// An idle worker may own the last permit. Disconnect it after both
-    /// passes, then give an unstarted lookup one final chance to run.
-    fn finish(
-        mut self,
-        worker: Option<Worker>,
-        scan: &mut HandleScan,
-        budget: &mut Budget,
-        lookup: impl FnOnce() -> Lookup,
-    ) {
-        if self != Self::Deferred || scan.interrupted || budget.exhausted() {
-            return;
-        }
-        if let Some(worker) = worker {
-            drop(worker);
-            crate::workers::wait_for_free_slot();
-        }
-        self.attempt(scan, budget, lookup);
+        self.interrupted |= budget.exhausted();
     }
 }
 
@@ -229,8 +185,6 @@ pub fn enum_handles(target: &Target, budget: &mut Budget) -> HandleScan {
     let target_value = target.handle().0 as usize;
     let mut cache = ProcessCache::new();
     let mut worker = None;
-    let mut plan = LookupPlan::for_target(target);
-    let lookup = || crate::file_holders::lookup(target, TIMEOUT);
     let mut scan = HandleScan::default();
     // These keys only filter a fresh snapshot. Duplicate from the retained
     // process and check the current object, even when a slot was reused.
@@ -276,18 +230,14 @@ pub fn enum_handles(target: &Target, budget: &mut Budget) -> HandleScan {
                 BatchStatus::Completed => {}
                 BatchStatus::Stalled => {
                     worker = None;
-                    scan.record_stall(budget);
+                    scan.record_stall(budget, target, || {
+                        crate::file_holders::lookup(target, TIMEOUT)
+                    });
+                    if scan.interrupted {
+                        return scan;
+                    }
                 }
                 BatchStatus::Failed => {
-                    scan.interrupted = true;
-                    return scan;
-                }
-            }
-            if outcome.status == BatchStatus::Stalled || outcome.skipped_blocked_handles > 0 {
-                if plan == LookupPlan::Ready {
-                    plan.attempt(&mut scan, budget, lookup);
-                }
-                if budget.exhausted() {
                     scan.interrupted = true;
                     return scan;
                 }
@@ -295,7 +245,6 @@ pub fn enum_handles(target: &Target, budget: &mut Budget) -> HandleScan {
             batcher.reclaimed = outcome.pending;
         }
     }
-    plan.finish(worker, &mut scan, budget, lookup);
     scan
 }
 
@@ -992,83 +941,79 @@ mod tests {
         assert!(matches!(check(slot, &alias, true), Query::Blocked));
         assert!(matches!(check((8, 2), &alias, false), Query::Blocked));
         assert!(matches!(check(slot, &reopened, true), Query::Match));
-        let mut scan = HandleScan {
-            skipped_blocked_handles: 1,
-            ..Default::default()
-        };
+        let mut scan = HandleScan::default();
         let mut budget = Budget::default();
-        LookupPlan::for_target(&target)
-            .attempt(&mut scan, &mut budget, || panic!("termination lookup"));
+        scan.record_stall(&mut budget, &target, || panic!("termination lookup"));
         assert!(scan.processes.is_empty());
-        assert_eq!(budget.used, 0);
+        assert_eq!(budget.used, 1);
         drop(old);
         assert!(matches!(check(slot, &alias, true), Query::Match));
     }
 
     #[test]
-    fn only_a_full_pool_defers_lookup_and_only_once() {
-        for result in [Lookup::Finished(vec![]), Lookup::TimedOut, Lookup::NoSlot] {
+    fn first_stall_alone_can_supplement_read_only_results() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let target = Target::open(file.path()).unwrap();
+        let pid = std::process::id();
+        let holder =
+            Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION, ScanMode::ReadOnly).unwrap();
+        let mut scan = HandleScan::default();
+        let mut budget = Budget::default();
+        scan.record_stall(&mut budget, &target, || Lookup::Finished(vec![holder]));
+        scan.record_stall(&mut budget, &target, || panic!("second lookup"));
+        assert!(scan.processes.contains_key(&pid));
+        assert_eq!(scan.timeouts, 2);
+        assert_eq!(budget.used, 2);
+        assert!(!scan.interrupted && !scan.lookup_timeout);
+    }
+
+    #[test]
+    fn lookup_failure_is_final_and_only_a_timeout_costs_an_extra_stall() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let target = Target::open(file.path()).unwrap();
+        for result in [Lookup::Finished(vec![]), Lookup::TimedOut] {
             let mut scan = HandleScan::default();
             let mut budget = Budget::default();
-            let mut plan = LookupPlan::Ready;
-            let busy = matches!(result, Lookup::NoSlot);
             let timed_out = matches!(result, Lookup::TimedOut);
-            plan.attempt(&mut scan, &mut budget, || result);
-            assert_eq!(plan == LookupPlan::Deferred, busy);
-            let mut retried = false;
-            plan.finish(None, &mut scan, &mut budget, || {
-                retried = true;
-                Lookup::NoSlot
-            });
-            assert_eq!(retried, busy);
-            assert_eq!(budget.used, usize::from(timed_out));
+            scan.record_stall(&mut budget, &target, || result);
+            scan.record_stall(&mut budget, &target, || panic!("retried lookup"));
             assert_eq!(scan.lookup_timeout, timed_out);
+            assert_eq!(budget.used, 2 + usize::from(timed_out));
+            assert!(!scan.interrupted);
         }
     }
 
     #[test]
-    fn late_lookup_respects_remaining_budget_and_interruption() {
-        let mut scan = HandleScan::default();
-        let mut budget = Budget {
-            used: SCAN_LIMIT - 1,
-        };
-        LookupPlan::Deferred.finish(None, &mut scan, &mut budget, || Lookup::TimedOut);
-        assert!(scan.lookup_timeout && scan.interrupted && budget.exhausted());
-        LookupPlan::Deferred.finish(None, &mut scan, &mut Budget::default(), || {
-            panic!("interrupted")
-        });
-        LookupPlan::Deferred.finish(None, &mut HandleScan::default(), &mut budget, || {
-            panic!("exhausted")
-        });
+    fn neither_handle_nor_lookup_timeouts_can_overrun_the_shared_budget() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let target = Target::open(file.path()).unwrap();
+        for remaining in [1, 2] {
+            let mut scan = HandleScan::default();
+            let mut budget = Budget {
+                used: SCAN_LIMIT - remaining,
+            };
+            scan.record_stall(&mut budget, &target, || {
+                assert_eq!(remaining, 2, "lookup after budget exhaustion");
+                Lookup::TimedOut
+            });
+            assert_eq!(scan.lookup_timeout, remaining == 2);
+            assert_eq!(budget.used, SCAN_LIMIT);
+            assert!(scan.interrupted);
+        }
     }
 
     #[test]
-    fn deferred_lookup_reuses_the_last_idle_worker_slot() {
-        let _guard = crate::workers::isolate_workers();
-        let _occupied = crate::workers::hold_scan_slots(SCAN_LIMIT - 1);
-        let file = tempfile::NamedTempFile::new().unwrap();
+    fn ambiguous_hard_links_disable_supplemental_lookup() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = tempfile::NamedTempFile::new_in(&directory).unwrap();
+        std::fs::hard_link(file.path(), directory.path().join("alias")).unwrap();
         let target = Target::open(file.path()).unwrap();
-        let worker = Worker::start(true, target.matcher.clone()).unwrap();
-        assert_eq!(
-            worker.run(one_pending_handle(), false).status,
-            BatchStatus::Completed
-        );
+        assert!(!target.single_link);
         let mut scan = HandleScan::default();
-        let mut budget = Budget::default();
-        let mut plan = LookupPlan::for_target(&target);
-        plan.attempt(&mut scan, &mut budget, || {
-            crate::file_holders::lookup(&target, TIMEOUT)
+        scan.record_stall(&mut Budget::default(), &target, || {
+            panic!("ambiguous lookup")
         });
-        assert_eq!(plan, LookupPlan::Deferred);
-        assert_eq!(budget.used, 0);
-        let mut started = false;
-        plan.finish(Some(worker), &mut scan, &mut budget, || {
-            let result = crate::file_holders::lookup(&target, TIMEOUT);
-            started = !matches!(result, Lookup::NoSlot);
-            result
-        });
-        assert!(started);
-        assert!(!scan.interrupted);
+        assert!(scan.processes.is_empty());
     }
 
     #[test]

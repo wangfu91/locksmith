@@ -7,8 +7,10 @@ use std::{
     io,
     sync::atomic::{AtomicUsize, Ordering},
     thread::Builder,
-    time::{Duration, Instant},
 };
+
+#[cfg(test)]
+use std::time::{Duration, Instant};
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -39,14 +41,6 @@ pub(crate) fn spawn(job: impl FnOnce() + Send + 'static) -> io::Result<()> {
         job();
     })?;
     Ok(())
-}
-
-/// Give a retiring worker a bounded chance to release its permit.
-pub(crate) fn wait_for_free_slot() {
-    let deadline = Instant::now() + Duration::from_millis(5);
-    while ACTIVE.load(Ordering::Relaxed) == SCAN_LIMIT && Instant::now() < deadline {
-        std::thread::yield_now();
-    }
 }
 
 /// Keep tests of admission independent of other tests' retiring workers.

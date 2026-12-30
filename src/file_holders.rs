@@ -30,11 +30,9 @@ use windows::{
     core::Owned,
 };
 
-/// Outcome of a read-only supplemental lookup. Only a full pool permits deferral.
+/// Outcome of the read-only supplemental lookup.
 pub enum Lookup {
-    /// No worker slot was available. No native query ran.
-    NoSlot,
-    /// The worker missed its deadline and may still hold its slot.
+    /// The worker missed its deadline and may still be running.
     TimedOut,
     /// Verified matches, possibly empty if the query failed or was unsupported.
     Finished(Vec<Process>),
@@ -133,17 +131,15 @@ fn open_matching(path: &Path, id: &Identity, name: &Path, deadline: Instant) -> 
         .then_some(fresh)
 }
 
-// Opening processes, validating liveness and re-opening the path all
-// run under one deadline. Only owned handles cross the channel.
-/// Limits how long the caller waits without cancelling a late worker.
-/// Report slot exhaustion separately from terminal startup failures.
+/// Opening processes, checking liveness and reopening the path share one
+/// deadline. A late worker can finish independently of the caller.
 fn bounded(
     deadline: Instant,
     job: impl FnOnce() -> Option<Vec<(u32, OwnedHandle)>> + Send + 'static,
 ) -> Lookup {
     let (send, recv) = mpsc::channel();
 
-    if let Err(error) = crate::workers::spawn(move || {
+    if crate::workers::spawn(move || {
         let result = job();
         // Classify by completion time even if the receiver has not timed out yet.
         let _ = send.send(if Instant::now() < deadline {
@@ -151,11 +147,10 @@ fn bounded(
         } else {
             Reply::Expired
         });
-    }) {
-        return match error.kind() {
-            std::io::ErrorKind::WouldBlock => Lookup::NoSlot,
-            _ => Lookup::Finished(Vec::new()),
-        };
+    })
+    .is_err()
+    {
+        return Lookup::Finished(Vec::new());
     }
     receive(&recv, deadline)
 }
