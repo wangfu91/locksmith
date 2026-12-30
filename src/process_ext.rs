@@ -232,26 +232,23 @@ fn enum_process_modules(
         Ok(needed as usize)
     })
     .context("EnumProcessModules failed")?;
-    Ok(collect_module_paths(
+    Ok(any_module_matches(
         modules,
         |module| mapped_module_path(&process.handle, module),
         matches,
     ))
 }
 
-fn collect_module_paths(
+/// Returns true on the first matching module path.
+/// Skips modules whose paths cannot be queried.
+fn any_module_matches(
     modules: impl IntoIterator<Item = HMODULE>,
-    mut query: impl FnMut(HMODULE) -> anyhow::Result<PathBuf>,
+    mut query_path: impl FnMut(HMODULE) -> anyhow::Result<PathBuf>,
     mut matches: impl FnMut(&Path) -> bool,
 ) -> bool {
-    for module in modules {
-        if let Ok(path) = query(module)
-            && matches(&path)
-        {
-            return true;
-        }
-    }
-    false
+    modules
+        .into_iter()
+        .any(|module| query_path(module).is_ok_and(|path| matches(&path)))
 }
 
 fn query_modules(
@@ -391,7 +388,7 @@ mod tests {
             HMODULE(std::ptr::without_provenance_mut(42)),
         ];
         let mut queried = Vec::new();
-        let scan = collect_module_paths(
+        let scan = any_module_matches(
             modules,
             |module| {
                 queried.push(module.0 as usize);
@@ -460,7 +457,7 @@ mod tests {
             HMODULE(std::ptr::without_provenance_mut(2)),
             HMODULE(std::ptr::without_provenance_mut(3)),
         ];
-        let scan = collect_module_paths(
+        let scan = any_module_matches(
             modules,
             |module| match module.0 as usize {
                 2 => anyhow::bail!("module unloaded"),
@@ -469,6 +466,30 @@ mod tests {
             |path| path == Path::new("module3.dll"),
         );
         assert!(scan);
+    }
+
+    #[test]
+    fn empty_module_list_never_queries_a_path() {
+        assert!(!any_module_matches(
+            [],
+            |_| panic!("unexpected path query"),
+            |_| panic!("unexpected path comparison"),
+        ));
+    }
+
+    #[test]
+    fn nonmatching_module_paths_return_false_after_checking_all_modules() {
+        let mut checked = 0;
+        let matched = any_module_matches(
+            [HMODULE::default(); 2],
+            |_| Ok(PathBuf::from("other.dll")),
+            |path| {
+                checked += 1;
+                path == Path::new("target.dll")
+            },
+        );
+        assert!(!matched);
+        assert_eq!(checked, 2);
     }
 
     #[test]
