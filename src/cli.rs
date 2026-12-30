@@ -9,7 +9,10 @@ use std::rc::Rc;
 use std::time::Instant;
 use windows::Win32::System::Console::GetConsoleProcessList;
 
-use crate::{handle_ext, path_ext, process_ext};
+use crate::{
+    discovery::{self, Discovery},
+    handle_ext, path_ext, process_ext,
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "locksmith", version)]
@@ -32,9 +35,8 @@ struct Cli {
     kill: bool,
 }
 
-/// Entry point for the packaged executable. Parses the host command line
-/// and may exit the process. Applications should call [`crate::scan`].
-pub fn main() -> ExitCode {
+/// Parse arguments and report operational failures on stderr.
+pub(crate) fn run() -> ExitCode {
     match run_cli() {
         Ok(status) => status,
         Err(error) => {
@@ -52,7 +54,7 @@ fn run_cli() -> anyhow::Result<ExitCode> {
         io::stdin().read_line(&mut String::new())?;
         return Ok(ExitCode::SUCCESS);
     }
-    run(&Cli::parse())
+    run_scan(&Cli::parse())
 }
 
 fn has_standalone_console() -> bool {
@@ -65,7 +67,7 @@ fn has_standalone_console() -> bool {
     unsafe { GetConsoleProcessList(&mut processes) == 1 }
 }
 
-fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
+fn run_scan(cli: &Cli) -> anyhow::Result<ExitCode> {
     let start = Instant::now();
     let mut budget = handle_ext::Budget::default();
     let scan = scan_target(cli, &mut budget, "scan")?;
@@ -267,20 +269,14 @@ fn scan_target(
     budget: &mut handle_ext::Budget,
     stage: &str,
 ) -> anyhow::Result<ScanResult> {
-    let reference_path = &cli.path;
-
-    if reference_path.as_os_str().is_empty() {
-        return Err(anyhow::anyhow!("Path cannot be empty"));
-    }
-
-    let mut target = path_ext::Target::open(reference_path)?;
+    let mut target = path_ext::Target::open(&cli.path)?;
 
     if cli.kill {
         target.prepare_for_termination()?;
     }
-    let discovery = crate::discover(&target, budget);
+    let discovery = discovery::discover(&target, budget);
     let partial = discovery.incomplete();
-    let crate::Discovery {
+    let Discovery {
         matches,
         timeouts,
         skipped_blocked_handles,

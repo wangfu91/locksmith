@@ -2,7 +2,7 @@
 name = "win-locksmith"
 version = "0.2.0"
 authors = ["Fu Wang <wangfu91@hotmail.com>"]
-description = "A Windows CLI and Rust library for finding processes using files and directories"
+description = "A Windows CLI for finding processes using files and directories"
 repository = "https://github.com/wangfu91/locksmith"
 license = "MIT"
 keywords = ["windows", "utility", "file-locks", "process"]
@@ -10,26 +10,14 @@ categories = ["command-line-utilities", "development-tools", "filesystem"]
 edition = "2024"
 readme = "README.md"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
-[package.metadata.docs.rs]
-default-target = "x86_64-pc-windows-msvc"
-no-default-features = true
-
 [[bin]]
 name = "locksmith"
 path = "src/main.rs"
-required-features = ["cli"]
-
-[features]
-default = ["cli"]
-cli = ["dep:clap", "dep:colored", "windows/Win32_System_Console"]
 
 [dependencies]
 anyhow = "1.0.105"
-clap = { version = "4.6.10", optional = true, features = ["derive"] }
-colored = { version = "3.1.1", optional = true }
-thiserror = "2.0.27"
+clap = { version = "4.6.10", features = ["derive"] }
+colored = "3.1.1"
 
 [dependencies.windows]
 version = "0.101.0"
@@ -38,6 +26,7 @@ features = [
     "Win32_Globalization",
     "Win32_System",
     "Win32_System_IO",
+    "Win32_System_Console",
     "Wdk_Foundation",
     "Win32_System_Threading",
     "Wdk_System",

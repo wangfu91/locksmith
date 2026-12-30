@@ -1,5 +1,3 @@
-#![cfg(feature = "cli")]
-
 use std::process::Command;
 
 fn assert_found_this_process(result: &std::process::Output) {
@@ -117,6 +115,14 @@ fn invalid_names_and_opened_devices_are_not_missing_paths() -> anyhow::Result<()
 
 #[test]
 fn help_and_argument_errors_have_expected_statuses() {
+    let empty = Command::new(env!("CARGO_BIN_EXE_locksmith"))
+        .arg("")
+        .output()
+        .unwrap();
+    assert_eq!(empty.status.code(), Some(2));
+    assert!(empty.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("<PATH>"));
+
     let version = Command::new(env!("CARGO_BIN_EXE_locksmith"))
         .arg("--version")
         .output()

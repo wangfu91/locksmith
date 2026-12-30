@@ -39,11 +39,10 @@ use windows::Win32::System::ProcessStatus::GetModuleFileNameExW;
 pub struct Process {
     pub pid: u32,
     handle: Owned<HANDLE>,
-    #[cfg(any(feature = "cli", test))]
     can_terminate: bool,
 }
 
-#[cfg(all(test, feature = "cli"))]
+#[cfg(test)]
 thread_local! {
     pub(crate) static IMAGE_PATH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -57,7 +56,6 @@ impl Process {
         Self {
             pid,
             handle: unsafe { Owned::new(HANDLE(handle.into_raw_handle())) },
-            #[cfg(any(feature = "cli", test))]
             can_terminate: false,
         }
     }
@@ -86,7 +84,6 @@ impl Process {
         } else {
             None
         };
-        #[cfg(any(feature = "cli", test))]
         let can_terminate = opened.is_some();
         let handle = match opened {
             Some(handle) => handle,
@@ -95,14 +92,12 @@ impl Process {
         Ok(Self {
             pid,
             handle,
-            #[cfg(any(feature = "cli", test))]
             can_terminate,
         })
     }
 
     /// Compare the retained process objects across scans. Windows may reuse a PID
     /// while the user is deciding whether to proceed.
-    #[cfg(any(feature = "cli", test))]
     pub fn same_identity(&self, other: &Self) -> bool {
         // SAFETY: both owning process handles remain live through the comparison.
         unsafe {
@@ -124,7 +119,7 @@ impl Process {
     }
 
     pub fn image_path(&self) -> anyhow::Result<PathBuf> {
-        #[cfg(all(test, feature = "cli"))]
+        #[cfg(test)]
         IMAGE_PATH_CALLS.set(IMAGE_PATH_CALLS.get() + 1);
         let units = string_ext::query_utf16(|buffer| {
             let mut length = buffer.len() as u32;
@@ -145,7 +140,6 @@ impl Process {
         Ok(PathBuf::from(OsString::from_wide(&units)))
     }
 
-    #[cfg(any(feature = "cli", test))]
     pub fn terminate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.can_terminate,

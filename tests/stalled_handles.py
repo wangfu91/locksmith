@@ -1,5 +1,6 @@
 """Manual Windows regression: python tests/stalled_handles.py path/to/locksmith.exe"""
 import ctypes as c
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import subprocess
@@ -7,6 +8,26 @@ import argparse
 import tempfile
 
 from watches import kernel, pending_watches
+
+
+def check_aliases(exe, tmp):
+    """More aliases than the stall limit must not exhaust a single scan."""
+    directory = Path(tmp) / "aliases"
+    directory.mkdir()
+    with pending_watches(directory, 1) as (watch,), ExitStack() as copies:
+        current = c.c_void_p(-1)  # Current process pseudo-handle.
+        for _ in range(17):
+            alias = c.c_void_p()
+            if not kernel.DuplicateHandle(current, watch, current, c.byref(alias),
+                                          0, False, 2):  # DUPLICATE_SAME_ACCESS
+                raise c.WinError(c.get_last_error())
+            copies.callback(kernel.CloseHandle, alias)
+        # Disable supplemental matches via --kill. Only answer no.
+        result = subprocess.run([exe, directory, "--kill"], input=b"n\n",
+                                capture_output=True, timeout=12)
+        assert result.returncode == 0 and not result.stdout, result
+        assert b"timed out or were skipped" in result.stderr, result
+        assert b"No locker found" not in result.stderr, result
 
 
 def check(exe, tmp):
@@ -59,5 +80,7 @@ if __name__ == "__main__":
     parser.add_argument("exe", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        check(args.exe.resolve(strict=True), tmp)
+        exe = args.exe.resolve(strict=True)
+        check_aliases(exe, tmp)
+        check(exe, tmp)
     print("Stalled handle checks passed")

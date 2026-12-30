@@ -1,6 +1,6 @@
 # Locksmith 🔒 [![Crates.io](https://img.shields.io/crates/v/win-locksmith.svg)](https://crates.io/crates/win-locksmith) [![Downloads](https://img.shields.io/crates/d/win-locksmith.svg)](https://crates.io/crates/win-locksmith) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A Windows CLI and Rust library that identify processes using a file or directory, helping you investigate why it cannot be deleted or modified.
+A Windows CLI that identifies processes using a file or directory, helping you investigate why it cannot be deleted or modified.
 
 ## ✨ Features
 
@@ -22,87 +22,6 @@ Or install with Cargo, which requires [Rust and Cargo](https://www.rust-lang.org
 ```sh
 cargo install win-locksmith
 ```
-
-## Rust library
-
-Starting with [0.2.0](CHANGELOG.md), Windows applications can call the
-read-only scanner directly. For library-only use, disable the default
-`cli` feature to skip `clap` and `colored`.
-
-```toml
-[dependencies]
-win-locksmith = { version = "0.2", default-features = false }
-```
-
-The API also works with the default features enabled. This keeps
-`cargo install win-locksmith` working for CLI users.
-
-```toml
-[dependencies]
-win-locksmith = "0.2"
-```
-
-```rust
-use std::io::ErrorKind;
-use win_locksmith::{scan, ScanError};
-
-fn main() -> Result<(), ScanError> {
-    let report = match scan(r"C:\work\report.txt") {
-        Ok(report) => report,
-        Err(ScanError::Target { source, .. }) if source.kind() == ErrorKind::NotFound => {
-            eprintln!("The file no longer exists");
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-
-    for process in &report.processes {
-        let name = process.name().unwrap_or_default().to_string_lossy();
-        println!("{} {name}", process.pid);
-    }
-    if report.has_warnings() {
-        eprintln!("Some processes may be missing");
-    }
-    Ok(())
-}
-```
-
-Run the [standalone example](examples/scan.rs) from this checkout on Windows.
-
-```powershell
-cargo run --no-default-features --example scan -- "C:\work\report.txt"
-```
-
-### Interpreting a scan
-
-| Result | Meaning |
-| --- | --- |
-| `ScanError::InvalidPath` | The path is empty or contains a NUL character. |
-| `ScanError::Target` | The file or directory could not be opened or resolved. Inspect `source.kind()` or `source.raw_os_error()`. |
-| `ScanError::ScanFailed` | Both discovery stages failed. Inspect `handles` and `modules` separately. |
-| `Ok(report)` | Check `report.has_warnings()` before interpreting an empty list. A single failed stage preserves matches from the other stage. |
-
-`has_warnings()` covers incomplete scans, timeouts and skipped blocked checks.
-`timeouts` counts new timeouts. `skipped_blocked_handles` counts checks skipped
-because a worker was still querying the same object. Several handles can
-refer to one object. Neither count alone sets `incomplete`. If `host_handles_skipped` is set,
-a PID lookup was active or the scanner could not get a stable snapshot
-after one retry.
-The process name borrows the file name from `image_path`, including the
-extension. Both are optional. Windows can reuse PIDs after a process exits.
-
-The blocking API scans a file or a directory and its descendants. It returns
-owned observations and never prompts or requests termination. A PID does
-not prove that a process prevents deletion. Access restrictions and races
-can hide matches even when a scan finishes.
-
-Concurrent calls serialize within one library instance. Run scans off the UI
-thread. An individual timeout can leave a worker holding a duplicate handle
-until Windows returns. If the scan worker holds the last slot, a read-only
-scan can retry an unstarted supplemental lookup after handle enumeration.
-If all worker slots are occupied when a scan needs a worker, handle scanning stops
-and the report is incomplete. See [worker lifetime](docs/architecture.md#embedded-scans)
-before polling from a long-running application.
 
 ## 🚀 Usage
 

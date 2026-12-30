@@ -991,21 +991,14 @@ mod tests {
     fn startup_errors_preserve_os_codes_and_partial_results() {
         let denied = || std::io::Error::from_raw_os_error(5);
         let failed = HandleScan::default().start_failed(denied());
-        let error = crate::Discovery::merge(failed, Err(anyhow!("modules")))
-            .into_report()
-            .unwrap_err();
-        assert!(
-            matches!(error, crate::ScanError::ScanFailed { handles, .. } if handles.raw_os_error() == Some(5))
+        let error = failed.error.unwrap();
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(5)
         );
-        let skipped = HandleScan {
-            host_handles_skipped: true,
-            ..Default::default()
-        }
-        .start_failed(denied());
-        let discovery = crate::Discovery::merge(skipped, Ok(vec![]));
-        assert!(discovery.handle_error.is_some());
-        let report = discovery.into_report().unwrap();
-        assert!(report.host_handles_skipped && report.incomplete);
         let busy = HandleScan::default().start_failed(std::io::ErrorKind::WouldBlock.into());
         assert!(busy.interrupted);
         let partial = HandleScan {

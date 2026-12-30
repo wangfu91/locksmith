@@ -25,10 +25,6 @@ pub(crate) enum ScanMode {
     /// Reports matches without requesting termination rights.
     ReadOnly,
     /// Checks candidates against a target with a verified file ID.
-    #[cfg_attr(
-        not(any(feature = "cli", test)),
-        expect(dead_code, reason = "Only the CLI prepares termination targets")
-    )]
     ForTermination { file_id: FileId },
 }
 
@@ -165,7 +161,6 @@ impl Target {
     }
 
     /// Enables termination checks only after acquiring the target's file ID.
-    #[cfg(any(feature = "cli", test))]
     pub fn prepare_for_termination(&mut self) -> anyhow::Result<()> {
         let file_id = file_id(self.handle())
             .context("Cannot safely terminate processes without a target file ID")?;
@@ -175,7 +170,6 @@ impl Target {
 
     /// Reopen the requested path and compare its NT path and file ID with the
     /// original. Keep the returned target alive through the termination request.
-    #[cfg(any(feature = "cli", test))]
     pub fn verify_path(&self) -> anyhow::Result<Self> {
         let mut fresh = Self::open(&self.requested_path)?;
         fresh.prepare_for_termination()?;
@@ -184,7 +178,6 @@ impl Target {
     }
 
     /// Requires two prepared targets with the same file ID and exact NT path.
-    #[cfg(any(feature = "cli", test))]
     pub fn verify_identity(&self, fresh: &Self) -> anyhow::Result<()> {
         anyhow::ensure!(
             matches!(self.scan_mode(), ScanMode::ForTermination { .. })
@@ -303,7 +296,10 @@ mod tests {
                 format!("{error:#}"),
                 format!("{message}: fixture.txt: {native}")
             );
-            assert_eq!(crate::io_error(error).raw_os_error(), Some(code.0 as i32));
+            assert_eq!(
+                error.downcast_ref::<windows::core::Error>().unwrap().code(),
+                native.code()
+            );
         }
     }
 
