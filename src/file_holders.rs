@@ -285,9 +285,12 @@ mod tests {
     }
 
     #[test]
-    fn lookup_requires_a_second_reply_and_keeps_only_confirmed_candidates() {
-        let path = std::env::current_exe().unwrap();
-        let target = Target::open(&path).unwrap();
+    fn lookup_requires_a_second_reply_and_keeps_only_confirmed_candidates() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("target.txt");
+        std::fs::write(&path, [])?;
+        let target = Target::open(&path)?;
+        assert!(target.single_link);
         // Simulate PID replies only. Use a real live process for the handle checks.
         let pid = std::process::id();
         let run = |second| {
@@ -311,6 +314,45 @@ mod tests {
         assert_eq!(confirmed[0].0, pid);
         assert!(run(Some(HashSet::new())).unwrap().is_empty());
         assert!(run(None).is_none());
+        drop(target);
+        dir.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn new_hard_link_stops_lookup_before_the_second_query() -> anyhow::Result<()> {
+        use windows::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("target.txt");
+        std::fs::write(&path, [])?;
+        let target = Target::open(&path)?;
+        assert!(target.single_link);
+        // The initial target was eligible, but the fresh open must recheck the link count.
+        if let Err(error) = std::fs::hard_link(&path, dir.path().join("alias.txt")) {
+            let code = error.raw_os_error().map(|code| code as u32);
+            if code == Some(ERROR_INVALID_FUNCTION.0) || code == Some(ERROR_NOT_SUPPORTED.0) {
+                return Ok(()); // The temporary volume does not support hard links.
+            }
+            return Err(error.into());
+        }
+        assert!(!Target::open(&path)?.single_link);
+        let mut calls = 0;
+        let result = lookup_verified_holders(
+            std::fs::File::open(&path)?.into(),
+            &path,
+            &target.nt_path,
+            Instant::now() + Duration::from_secs(5),
+            |_, _| {
+                calls += 1;
+                Some(HashSet::from([std::process::id()]))
+            },
+        );
+        assert_eq!(calls, 1);
+        assert!(result.is_none());
+        drop(target);
+        dir.close()?;
+        Ok(())
     }
 
     #[test]
